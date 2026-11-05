@@ -43,9 +43,17 @@ pure pieces join the policy library with KUnit: the law's step on both sides
 of its band and its stop, the floor and the request within floor and cap,
 the stall rule, the idle pump.
 
-Nothing of this commit has run on the tablet yet: F6 runs 1 to 3 of the plan
-are its flights - 60 s at 1 A with the normal exit, a cable pull at 1 A, and
-the deliberate watchdog trip.
+Flown on the OnePlus Pad 4 on 2026-11-05 with the owner's Anker PPS source
+(F6 of the plan, flight sheet F6): 60 s at 0.9 to 1.1 A under the voltage
+law with the normal exit; a cable pull with the pump switching, the exit
+with the source gone and nothing sourced back onto the connector; and the
+deliberate watchdog trip, where the SC8547D stopped the pump itself 1.2 s
+after its samples ceased and the session stopped at its next sample and
+exited to the 9 V contract. Three revisions came out of the flights: the
+over-RDO stop needs a second of excess, since a current-limited source
+overshoots for a sample now and then; the enable's window check tolerates
+half a law step of ADC noise; and the law's -40 mV band answers an
+over-reading first.
 
 Signed-off-by: John Stockdale <jstockdale@gmail.com>
 Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
