@@ -4639,3 +4639,31 @@ Anker, 06:03:33, idle, no unplug, with the rev 2c flight modules loaded and the 
 or a reset is not known) — the PMIC PON block's bytes were read on the new boot and await decoding; a ramoops
 region is wanted, and the flight modules cannot be excluded for it. The module-link lesson: the kernel's directory make target
 compiles but does not relink `.ko`; the single-target form does, and `M=` litters the source tree.
+
+## 2026-11-05, midday — the pump's window is the SC8547D's own; the audit; the in-session restart (C3 rev 3, 0100)
+
+Three more F7a attempts after the night's five, each one revision on, and an audit of the vendor driver that this board
+binds, the register header and our own research report, by four parallel readers over 1.4 M tokens of source.
+
+- **Attempt 6 (rev 2d, the Anker on, the owner at the UI):** the pump stopped 57 s in when the Power settings page was
+  opened; the frames show the source's output dipping 56 mV at a steady 2.47 A, the pump off 15 ms later, and the Anker
+  sending two PD Alert messages — its current limit at the 2.8 A RDO. **Rev 2e** put the RDO 500 mA over the setpoint.
+- **Attempt 7 (rev 2e):** the owner opened Chrome; the pack sagged 105 mV in 200 ms and the pump's input went 2.44 → 3.47 A
+  while its VBUS/2·VOUT ratio went 1.023 → 1.037; the chip stopped at 1.030 again. From a steady 1.023 the ceiling is 30 mV
+  of pack sag away at any setpoint; no margin reaches it. **Rev 2f** wrote the vendor's "Disable VBUS_IN_RANGE" bit (REG
+  0x3C bit 6, written and read back on both pumps); **attempt 8** stopped the same way at 1.0295 — the bit does not disarm
+  the running comparator on this part.
+- **The audit** (readers over `oplus_hal_sc8547d.c`, its slave variant, `oplus_sc8547.h`, `oplus_chg_pps.c`,
+  `oplus_virtual_cp.c`, our report): the bound stock driver never writes 0x3C in a 2:1 session on either pump, never
+  disarms or masks the comparators on its main pump, and never starts a stopped pump again — a pump found not switching is
+  an "abnormal close" and the session ends on PD 5 V with no automatic re-entry; stock stays under the window by budget
+  (≤ 2.5 A per pump). It also found two register-mapping errors in our pump driver, both from D7/0083 citing the plain
+  SC8547 drivers instead of the SC8547D one: the VOOC PHY timing byte written to 0x3A instead of 0x34, and CONTROL bit 2
+  set where stock-D writes 0x80/0x81; and an instrumentation gap: our fault latch read the live STAT register 0x0E and
+  never the latched flags at 0x0F or the PMID2OUT flags at 0x0D, which stock classifies as faults. Register facts and the
+  report reconciliation are in the C-series flight sheet.
+- **Rev 3 (0099):** a main pump stopped with no fault latched is a soft stop: the session lifts the bus again, re-checks
+  the enable condition and starts the pump, the RDO kept; six times in ten minutes, then the stop stands. **0100:** the
+  register map as the vendor's own driver has it, and the 0x06–0x0F block read with the flags on record. Both strict
+  checkpatch clean, both Kconfig builds clean, KUnit 33/33 unchanged; the 99-patch series applies on the pin; flight modules
+  `pps-flight-c3r3-b820882d` loaded. The restart's flight (attempt 9, the owner using the tablet) and F7a.2 are next.

@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Thu, 5 Nov 2026 13:04:54 -0800
+Subject: [PATCH] power: supply: sc8547: the register map of the SC8547D, as
+ its own vendor driver has it
+
+The pump driver had taken two register facts from the vendor's plain SC8547
+drivers (oplus_sc8547.c and the dedicated slave driver), which this board
+does not bind; the driver it binds to both pumps is oplus_hal_sc8547d.c,
+the SC8547D one, and it differs in both. The VOOC PHY's timing byte - bit 6
+holds bit 0 of a frame for 800 us, the vendor's comment - is register 0x34
+on this part, written 0x60 at every setup; the 0x3a this driver wrote is
+another register here, which idles at 0xc0 and which the vendor never
+touches. The CONTROL byte is 0x80 for the main pump and 0x81 for the second,
+the enable bit and the second pump's frequency bit; the plain drivers' bit 2
+is not for this part. Both flew as they were, SuperVOOC and PD PPS alike,
+so neither is known to have mattered; they are corrected because they were
+wrong.
+
+The fault latch reads the whole block from STATUS to FLAG in one transfer,
+as the vendor's driver takes it, instead of three registers of which 0x0e
+is the live comparators and not the latched flags. The flags at 0x0f and
+the PMID2OUT flags in bits 3 and 2 of 0x0d - the 2:1 relation's own
+protection, +500/-100 mV as the vendor sets it - count as faults and go on
+record: in the sample's status bytes, in the fault line, in the pump's
+interrupt line and in a session's lift and stop lines. Eight sessions ended
+by the pump's VBUS comparators were recorded without them.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ drivers/power/supply/sc8547_charger.c    | 66 ++++++++++++++++--------
+ drivers/power/supply/sc8547_pps.c        | 11 ++--
+ drivers/power/supply/sc8547_svooc_core.c |  8 +--
+ include/linux/power/sc8547.h             | 11 +++-
+ 4 files changed, 64 insertions(+), 32 deletions(-)
+
+diff --git a/drivers/power/supply/sc8547_charger.c b/drivers/power/supply/sc8547_charger.c
+index 4284c91dbe32..268dc6298d0c 100644
+--- a/drivers/power/supply/sc8547_charger.c
++++ b/drivers/power/supply/sc8547_charger.c
+@@ -32,6 +32,7 @@
+ #define SC8547_MODE		0x09
+ #define SC8547_PMID2OUT		0x0d
+ #define SC8547_PROTECTION	0x0e
++#define SC8547_FLAGS		0x0f
+ #define SC8547_IRQ_MASK		0x10
+ #define SC8547_ADC_CTRL		0x11
+ #define SC8547_ADC_IBUS		0x13
+@@ -40,8 +41,12 @@
+ #define SC8547_VOOC_CTRL	0x2b
+ #define SC8547_DET_CTRL		0x33
+ #define SC8547_DEVICE_ID	0x36
+-/* The VOOC PHY's timing: bit 6 holds bit 0 of a frame for 800 us. */
+-#define SC8547_PHY_TIMING	0x3a
++/*
++ * The VOOC PHY's timing on the SC8547D: bit 6 holds bit 0 of a frame for
++ * 800 us. The vendor's own SC8547D driver writes 0x34; the plain SC8547
++ * drivers' 0x3a is another register on this part.
++ */
++#define SC8547_PHY_TIMING	0x34
+ #define SC8547_OTG		0x3b
+ #define SC8547_MAX_REGISTER	0x3c
+ 
+@@ -56,8 +61,10 @@
+ #define SC8547_STATUS_PIN_DIAG		BIT(0)
+ #define SC8547_CONTROL_EN		BIT(7)
+ #define SC8547_CONTROL_RESET		BIT(6)
+-/* Set in every control write of the factory driver; not in the public map. */
+-#define SC8547_CONTROL_FACTORY		BIT(2)
++/*
++ * The vendor's SC8547D driver writes 0x80 or 0x81: bit 0 for its second pump,
++ * no other bit; the plain SC8547 drivers' bit 2 is not for this part.
++ */
+ #define SC8547_CONTROL_600KHZ		BIT(0)
+ #define SC8547_MODE_UCP_RISE_MASK	BIT(4)
+ #define SC8547_MODE_WD_TIMEOUT		BIT(3)
+@@ -68,6 +75,9 @@
+ #define SC8547_PROTECTION_IBAT_OCP	BIT(5)
+ #define SC8547_PROTECTION_VBUS_OVP	BIT(4)
+ #define SC8547_PROTECTION_IBUS_OCP	BIT(3)
++/* FLAG (0x0f) has the same bits, latched. PMID2OUT (0x0d) flags its UVP and OVP. */
++#define SC8547_PMID2OUT_UVP_FLAG	BIT(3)
++#define SC8547_PMID2OUT_OVP_FLAG	BIT(2)
+ #define SC8547_ADC_EN			BIT(7)
+ #define SC8547_ADC_FREEZE		BIT(5)
+ #define SC8547_OTG_EN			BIT(2)
+@@ -173,15 +183,22 @@ static int sc8547_stop_locked(struct sc8547 *cp)
+ }
+ 
+ static int sc8547_fault_health(unsigned int status, unsigned int protection,
+-			       unsigned int mode)
++			       unsigned int mode, unsigned int flags,
++			       unsigned int pmid2out)
+ {
++	/* The live comparators and the latched flags, which reading clears. */
++	unsigned int prot = protection | flags;
++
+ 	if (status & (SC8547_STATUS_TSHUT_FLAG | SC8547_STATUS_TSHUT))
+ 		return POWER_SUPPLY_HEALTH_OVERHEAT;
+-	if (protection & (SC8547_PROTECTION_VOUT_OVP | SC8547_PROTECTION_VBAT_OVP |
+-			  SC8547_PROTECTION_VBUS_OVP))
++	if (prot & (SC8547_PROTECTION_VOUT_OVP | SC8547_PROTECTION_VBAT_OVP |
++		    SC8547_PROTECTION_VBUS_OVP))
+ 		return POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+-	if (protection & (SC8547_PROTECTION_IBAT_OCP | SC8547_PROTECTION_IBUS_OCP))
++	if (prot & (SC8547_PROTECTION_IBAT_OCP | SC8547_PROTECTION_IBUS_OCP))
+ 		return POWER_SUPPLY_HEALTH_OVERCURRENT;
++	/* The 2:1 relation's own protection: PMID against VOUT. */
++	if (pmid2out & (SC8547_PMID2OUT_UVP_FLAG | SC8547_PMID2OUT_OVP_FLAG))
++		return POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+ 	if (mode & SC8547_MODE_WD_TIMEOUT)
+ 		return POWER_SUPPLY_HEALTH_WATCHDOG_TIMER_EXPIRE;
+ 	if (status & SC8547_STATUS_SS_TIMEOUT)
+@@ -205,29 +222,34 @@ static int sc8547_fault_health(unsigned int status, unsigned int protection,
+ static int sc8547_check_locked(struct sc8547 *cp, bool *switching,
+ 			       struct sc8547_status *regs)
+ {
+-	unsigned int status, protection, mode;
++	/* STATUS through FLAG in one read, as the vendor's driver takes them. */
++	u8 b[SC8547_FLAGS - SC8547_STATUS + 1];
++	unsigned int status, protection, mode, flags, pmid2out;
+ 	int health, ret;
+ 
+-	ret = regmap_read(cp->regmap, SC8547_STATUS, &status);
+-	if (!ret)
+-		ret = regmap_read(cp->regmap, SC8547_PROTECTION, &protection);
+-	if (!ret)
+-		ret = regmap_read(cp->regmap, SC8547_MODE, &mode);
++	ret = regmap_bulk_read(cp->regmap, SC8547_STATUS, b, sizeof(b));
+ 	if (ret)
+ 		return ret;
++	status = b[0];
++	mode = b[SC8547_MODE - SC8547_STATUS];
++	pmid2out = b[SC8547_PMID2OUT - SC8547_STATUS];
++	protection = b[SC8547_PROTECTION - SC8547_STATUS];
++	flags = b[SC8547_FLAGS - SC8547_STATUS];
+ 	if (switching)
+ 		*switching = status & SC8547_STATUS_SWITCHING;
+ 	if (regs) {
+ 		regs->status = status;
+ 		regs->protection = protection;
+ 		regs->mode = mode;
++		regs->pmid2out = pmid2out;
++		regs->flags = flags;
+ 	}
+-	health = sc8547_fault_health(status, protection, mode);
++	health = sc8547_fault_health(status, protection, mode, flags, pmid2out);
+ 	if (health == POWER_SUPPLY_HEALTH_GOOD)
+ 		return cp->health == POWER_SUPPLY_HEALTH_GOOD ? 0 : -EIO;
+ 	if (cp->health == POWER_SUPPLY_HEALTH_GOOD) {
+-		dev_err(cp->dev, "fault: status %02x protection %02x mode %02x\n",
+-			status, protection, mode);
++		dev_err(cp->dev, "fault: status %02x protection %02x mode %02x flags %02x pmid2out %02x\n",
++			status, protection, mode, flags, pmid2out);
+ 		cp->health = health;
+ 	}
+ 	if (cp->enabled && sc8547_stop_locked(cp))
+@@ -455,8 +477,9 @@ int sc8547_sample(struct sc8547 *cp, struct sc8547_sample *sample)
+ 	 */
+ 	mutex_lock(&cp->lock);
+ 	ret = cp->prepared ? sc8547_check_locked(cp, &sample->switching, &regs) : -EINVAL;
+-	/* The raw byte, for a pump that stopped switching without a fault. */
++	/* The raw bytes, for a pump that stopped switching without a fault. */
+ 	sample->status = regs.status;
++	sample->flags = regs.flags;
+ 	/* Reading the control register services the watchdog. */
+ 	if (!ret)
+ 		ret = regmap_read(cp->regmap, SC8547_CONTROL, &control);
+@@ -553,8 +576,8 @@ static irqreturn_t sc8547_irq(int irq, void *data)
+ 	 */
+ 	if (!ret && cp->enabled && cp->last.switching && !switching && !cp->stop_said) {
+ 		cp->stop_said = true;
+-		dev_info(cp->dev, "switching stopped: status %02x protection %02x mode %02x\n",
+-			 regs.status, regs.protection, regs.mode);
++		dev_info(cp->dev, "switching stopped: status %02x protection %02x mode %02x flags %02x pmid2out %02x\n",
++			 regs.status, regs.protection, regs.mode, regs.flags, regs.pmid2out);
+ 	}
+ 	health ^= cp->health;
+ 	mutex_unlock(&cp->lock);
+@@ -657,8 +680,7 @@ static int sc8547_parse(struct sc8547 *cp)
+ 	if (frequency != 500000 && frequency != 600000)
+ 		return dev_err_probe(dev, -EINVAL, "Invalid switching frequency %u\n",
+ 				     frequency);
+-	cp->control = SC8547_CONTROL_FACTORY |
+-		      (frequency == 600000 ? SC8547_CONTROL_600KHZ : 0);
++	cp->control = frequency == 600000 ? SC8547_CONTROL_600KHZ : 0;
+ 	cp->always_otg = device_property_read_bool(dev, "southchip,always-otg-en");
+ 	return 0;
+ }
+diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
+index ca6acf6feda3..66b96157e08a 100644
+--- a/drivers/power/supply/sc8547_pps.c
++++ b/drivers/power/supply/sc8547_pps.c
+@@ -967,9 +967,9 @@ static void svooc_pps_work(struct work_struct *work)
+ 	if (regs_read) {
+ 		p->regs = regs;
+ 		p->lifted = true;
+-		dev_info(sv->dev, "PD PPS pump at the lift: status %02x protection %02x mode %02x ocp %02x, vbus %d uV\n",
+-			 regs.status, regs.protection, regs.mode, regs.ibus_ocp,
+-			 sv->sample[0].vbus_uv);
++		dev_info(sv->dev, "PD PPS pump at the lift: status %02x protection %02x mode %02x ocp %02x flags %02x pmid2out %02x, vbus %d uV\n",
++			 regs.status, regs.protection, regs.mode, regs.ibus_ocp, regs.flags,
++			 regs.pmid2out, sv->sample[0].vbus_uv);
+ 	}
+ 	if (ret)
+ 		goto stop;
+@@ -1370,8 +1370,9 @@ static int svooc_pps_restart(struct sc8547_svooc *sv)
+ 	p->restarts_in_window++;
+ 	p->restarts++;
+ 	dev_info(sv->dev,
+-		 "PD PPS pump stopped by its window: status %02x, %d uA, %d uV over 2 x %d uV; restart %u, lifting again from %d mV\n",
+-		 m->status, m->ibus_ua, m->vbus_uv, m->vout_uv, p->restarts, p->sent_uv / 1000);
++		 "PD PPS pump stopped by its window: status %02x flags %02x, %d uA, %d uV over 2 x %d uV; restart %u, lifting again from %d mV\n",
++		 m->status, m->flags, m->ibus_ua, m->vbus_uv, m->vout_uv, p->restarts,
++		 p->sent_uv / 1000);
+ 	sv->state = SVOOC_PPS_LIFT;
+ 	/* The lift's clock, for the shared identify timeout. */
+ 	sv->started = now;
+diff --git a/drivers/power/supply/sc8547_svooc_core.c b/drivers/power/supply/sc8547_svooc_core.c
+index d57e91421fb7..4a3641b7163d 100644
+--- a/drivers/power/supply/sc8547_svooc_core.c
++++ b/drivers/power/supply/sc8547_svooc_core.c
+@@ -50,7 +50,7 @@
+ #define SC8547_PHY_IRQ_MASK	0x30
+ #define SC8547_PREDATA		0x31
+ #define SC8547_DET_CTRL		0x33
+-#define SC8547_PHY_TIMING	0x3a
++#define SC8547_PHY_TIMING	0x34
+ 
+ #define SC8547_PHY_TX_DONE	BIT(0)
+ #define SC8547_PHY_RX_DONE	BIT(1)
+@@ -830,9 +830,9 @@ static int svooc_check_running(struct sc8547_svooc *sv)
+ 				       &sv->disagree, &sv->over_samples);
+ 	/* No fault is latched for a pump that stopped on its own: say what it read. */
+ 	if (ret == -EIO && sv->state == SVOOC_RUNNING)
+-		dev_warn(sv->dev, "%s: the main pump stopped switching (status %02x, %d uA at %d uV)\n",
+-			 sv->ops->name, sv->sample[0].status, sv->sample[0].ibus_ua,
+-			 sv->sample[0].vbus_uv);
++		dev_warn(sv->dev, "%s: the main pump stopped switching (status %02x flags %02x, %d uA at %d uV)\n",
++			 sv->ops->name, sv->sample[0].status, sv->sample[0].flags,
++			 sv->sample[0].ibus_ua, sv->sample[0].vbus_uv);
+ 	if (ret)
+ 		return ret;
+ 	/*
+diff --git a/include/linux/power/sc8547.h b/include/linux/power/sc8547.h
+index 836ecdb6388a..aa95e04e0523 100644
+--- a/include/linux/power/sc8547.h
++++ b/include/linux/power/sc8547.h
+@@ -23,6 +23,8 @@ struct sc8547;
+  *	flags, bits 5 and 4 the VBUS low and high comparators of the 2:1 window.
+  *	A pump that stopped switching on its own says why here, where no
+  *	fault is latched.
++ * @flags: FLAG (0x0f) as read for this sample: the latched protection flags,
++ *	which reading clears.
+  */
+ struct sc8547_sample {
+ 	int ibus_ua;
+@@ -34,21 +36,28 @@ struct sc8547_sample {
+ 	int health;
+ 	bool switching;
+ 	u8 status;
++	u8 flags;
+ };
+ 
+ /**
+  * struct sc8547_status - the pump's status registers, as read through its fault latch
+  * @status: STATUS (0x06): the comparators and the flags, which reading clears;
+  *	bits 5 and 4 are the VBUS low and high comparators of the 2:1 window.
+- * @protection: PROTECTION (0x0e): the protection flags.
++ * @protection: STAT (0x0e): the live protection comparators.
+  * @mode: MODE (0x09): the watchdog and its timeout flag.
+  * @ibus_ocp: IBUS_OCP (0x05): the input current limit and the UCP deglitch bit.
++ * @pmid2out: PMID2OUT (0x0d): the thresholds of the 2:1 relation's own
++ *	protection and, in bits 3 and 2, its UVP and OVP flags.
++ * @flags: FLAG (0x0f): the latched protection flags, which reading clears;
++ *	the vendor's own driver classifies faults from these, not the live bits.
+  */
+ struct sc8547_status {
+ 	u8 status;
+ 	u8 protection;
+ 	u8 mode;
+ 	u8 ibus_ocp;
++	u8 pmid2out;
++	u8 flags;
+ };
+ 
+ struct sc8547 *sc8547_get(struct device *consumer, struct fwnode_handle *fwnode);
+-- 
+2.53.0
+

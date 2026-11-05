@@ -86,6 +86,44 @@ source as current-limited once: the stall rule counted four upward steps,
 and four 20 mV steps ask for 80 mV, which the source follows late; it now
 counts the millivolts asked, 160 of them.
 
+The sixth flight lost the pump 57 s in when the owner opened a settings
+page: the tablet's own load stepped, the pack sagged, the pump's input
+spiked past a 2.8 A RDO from 2.47 A, the source folded its voltage - it
+sent two PD Alert messages, which this firmware does not read - and the
+pump fell through the low side of its window. The RDO's margin over the
+setpoint is 500 mA now: a half-ampere spike at the input stays under the
+source's limit, and a 3.0 A instant still sits inside the pump's window.
+
+The seventh flight settled it: an app launch sagged the pack 105 mV, the
+pump answered with a further ampere at its input, VBUS over twice VOUT
+went from 1.023 to 1.037 and the comparator stopped the converter - as it
+had in four flights before on smaller steps. A 2:1 pump fed from a voltage
+source answers a sag of its output with more current and a higher ratio;
+from a steady 1.023 the ceiling is 30 mV of sag away at any setpoint, and
+no request margin reaches it. So the pump driver disarms the VBUS-in-range
+comparators at prepare (REG 0x3c bit 6), as the factory driver does on its
+slave pump, and reads them as advisory bits only; the 2:1 relation stays
+guarded by PMID2OUT at +500/-100 mV, which the factory host sets too and
+which that spike stayed well inside, by OCP and OVP, and by the session's
+own window referenced to the gauge.
+
+The eighth flight closed the register question: the vendor driver's
+"Disable VBUS_IN_RANGE" bit, written and read back on both pumps, left the
+stop where it was, and a reading of that driver against the device tree
+shows it never writes the bit on a 2:1 session on either pump, never
+disarms or masks the comparators on its main pump, and never starts a
+stopped pump again - its session ends on 5 V. It stays under the
+comparators by budget, 2.5 A per pump at most, and a load step at the
+battery would stop its pump as it stops ours.
+
+So a main pump that stopped switching with no fault latched is a soft stop
+here. The session lifts the bus again - the request comes down into the
+lift window, the pump's registers are read, the enable condition checked,
+the pump started - and the voltage law climbs back, the RDO kept; six
+times in ten minutes, then the stop stands. The identify timeout's clock
+restarts with the lift. The window's own stop is the only kind taken this
+way: a latched fault still ends the session.
+
 The pure pieces join the policy library with KUnit: the current law's
 ladder on both sides and at the target, the target's bounds and its
 granularity, the RDO's margin and bounds, the voltage law's bands, steps
@@ -95,18 +133,18 @@ rules want.
 Signed-off-by: John Stockdale <jstockdale@gmail.com>
 Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
 ---
- drivers/power/supply/sc8547_charger.c         |  23 +-
+ drivers/power/supply/sc8547_charger.c         |  43 ++-
  drivers/power/supply/sc8547_direct_policy.c   |  22 +-
- drivers/power/supply/sc8547_direct_policy.h   | 209 ++++++++++++--
- .../power/supply/sc8547_direct_policy_test.c  | 268 +++++++++++++-----
- drivers/power/supply/sc8547_pps.c             | 149 +++++++++-
- drivers/power/supply/sc8547_svooc.h           |   5 +
- drivers/power/supply/sc8547_svooc_core.c      |  49 +++-
+ drivers/power/supply/sc8547_direct_policy.h   | 213 ++++++++++++--
+ .../power/supply/sc8547_direct_policy_test.c  | 269 +++++++++++++-----
+ drivers/power/supply/sc8547_pps.c             | 230 ++++++++++++++-
+ drivers/power/supply/sc8547_svooc.h           |   9 +
+ drivers/power/supply/sc8547_svooc_core.c      |  57 +++-
  include/linux/power/sc8547.h                  |   5 +
- 8 files changed, 607 insertions(+), 123 deletions(-)
+ 8 files changed, 720 insertions(+), 128 deletions(-)
 
 diff --git a/drivers/power/supply/sc8547_charger.c b/drivers/power/supply/sc8547_charger.c
-index 221cde6f9e86..576fcd7b4518 100644
+index 221cde6f9e86..4284c91dbe32 100644
 --- a/drivers/power/supply/sc8547_charger.c
 +++ b/drivers/power/supply/sc8547_charger.c
 @@ -100,6 +100,8 @@ struct sc8547 {
@@ -118,7 +156,41 @@ index 221cde6f9e86..576fcd7b4518 100644
  };
  
  static const struct reg_sequence sc8547_defaults[] = {
-@@ -365,6 +367,7 @@ int sc8547_enable(struct sc8547 *cp)
+@@ -186,10 +188,12 @@ static int sc8547_fault_health(unsigned int status, unsigned int protection,
+ 		return POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE;
+ 	if (status & SC8547_STATUS_PIN_DIAG)
+ 		return POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
+-	/* An input out of the 2:1 window is normal until the pump switches. */
+-	if ((status & SC8547_STATUS_SWITCHING) &&
+-	    (status & (SC8547_STATUS_VBUS_LOW | SC8547_STATUS_VBUS_HIGH)))
+-		return POWER_SUPPLY_HEALTH_OVERVOLTAGE;
++	/*
++	 * The VBUS comparators (bits 5 and 4) stop the converter without a
++	 * fault: a session reads them in the sample's status byte and may start
++	 * the pump again; the 2:1 relation is guarded by PMID2OUT and the
++	 * session's own window.
++	 */
+ 	return POWER_SUPPLY_HEALTH_GOOD;
+ }
+ 
+@@ -312,6 +316,16 @@ EXPORT_SYMBOL_GPL(sc8547_regmap);
+  */
+ int sc8547_prepare(struct sc8547 *cp)
+ {
++	/*
++	 * PMID2OUT +500/-100 mV guards the 2:1 relation while switching, as the
++	 * factory host sets it. The VBUS comparators (1.03 x 2 VOUT on this
++	 * part, STATUS bits 5 and 4) stop the converter on their own whenever a
++	 * load step at the output raises the ratio - a 2:1 pump fed from a
++	 * voltage source answers a sag of its output with more input current -
++	 * and the factory driver's REG 0x3c bit 6 does not disarm them here
++	 * (F7a attempt 8, 2026-11-05: written and read back, the same stop).
++	 * Such a stop latches no fault; the session sees it off and restarts it.
++	 */
+ 	static const struct reg_sequence setup[] = {
+ 		{ SC8547_VAC_OVP, 0x01 },
+ 		{ SC8547_PMID2OUT, 0x70 },
+@@ -365,6 +379,7 @@ int sc8547_enable(struct sc8547 *cp)
  					 SC8547_MODE_WATCHDOG, SC8547_WATCHDOG_1S);
  	if (!ret) {
  		cp->enabled = true;
@@ -126,7 +198,7 @@ index 221cde6f9e86..576fcd7b4518 100644
  		ret = regmap_write(cp->regmap, SC8547_CONTROL,
  				   cp->control | SC8547_CONTROL_EN);
  	}
-@@ -430,6 +433,7 @@ EXPORT_SYMBOL_GPL(sc8547_stop);
+@@ -430,6 +445,7 @@ EXPORT_SYMBOL_GPL(sc8547_stop);
   */
  int sc8547_sample(struct sc8547 *cp, struct sc8547_sample *sample)
  {
@@ -134,7 +206,7 @@ index 221cde6f9e86..576fcd7b4518 100644
  	unsigned int control;
  	int ret;
  
-@@ -438,7 +442,9 @@ int sc8547_sample(struct sc8547 *cp, struct sc8547_sample *sample)
+@@ -438,7 +454,9 @@ int sc8547_sample(struct sc8547 *cp, struct sc8547_sample *sample)
  	 * the adapter waits only a few milliseconds for it.
  	 */
  	mutex_lock(&cp->lock);
@@ -145,7 +217,7 @@ index 221cde6f9e86..576fcd7b4518 100644
  	/* Reading the control register services the watchdog. */
  	if (!ret)
  		ret = regmap_read(cp->regmap, SC8547_CONTROL, &control);
-@@ -517,7 +523,9 @@ EXPORT_SYMBOL_GPL(sc8547_set_phy_handler);
+@@ -517,7 +535,9 @@ EXPORT_SYMBOL_GPL(sc8547_set_phy_handler);
  static irqreturn_t sc8547_irq(int irq, void *data)
  {
  	struct sc8547 *cp = data;
@@ -156,7 +228,7 @@ index 221cde6f9e86..576fcd7b4518 100644
  
  	/* The PHY answers the adapter within milliseconds: it goes first. */
  	mutex_lock(&cp->phy_lock);
-@@ -526,7 +534,16 @@ static irqreturn_t sc8547_irq(int irq, void *data)
+@@ -526,7 +546,16 @@ static irqreturn_t sc8547_irq(int irq, void *data)
  	mutex_unlock(&cp->phy_lock);
  	mutex_lock(&cp->lock);
  	health = cp->health;
@@ -229,7 +301,7 @@ index d6688cb00c2b..222b66ac667f 100644
  	if (second_on && abs(second->vbus_uv - main->vbus_uv) > 250000) {
  		if (++*disagree > 1)
 diff --git a/drivers/power/supply/sc8547_direct_policy.h b/drivers/power/supply/sc8547_direct_policy.h
-index 8a8891b0fc96..96e95a6cc6ef 100644
+index 8a8891b0fc96..5934b8ba9e0d 100644
 --- a/drivers/power/supply/sc8547_direct_policy.h
 +++ b/drivers/power/supply/sc8547_direct_policy.h
 @@ -24,6 +24,13 @@
@@ -246,7 +318,7 @@ index 8a8891b0fc96..96e95a6cc6ef 100644
  /* Hard stops: the cell and the pump die, in tenths of a degree Celsius. */
  #define SC8547_DIRECT_CELL_MAX_DC	440
  #define SC8547_DIRECT_DIE_MAX_DC	700
-@@ -121,22 +128,58 @@ enum sc8547_direct_cold {
+@@ -121,22 +128,61 @@ enum sc8547_direct_cold {
  /*
   * The hold with a pump switching (C2): the source is asked for 1 A through the
   * RDO and the request voltage follows the measured input current, the voltage
@@ -264,9 +336,12 @@ index 8a8891b0fc96..96e95a6cc6ef 100644
 + * over it, 20 mV steps within 500 mA of it (a 40 mV step moves the input
 + * current by about 0.5 A at 3 A on this board: F7a attempt 2, 2026-11-05,
 + * hunted 2.9 <-> 3.1 A on 40 mV steps); a stop beyond 300 mA over the RDO. The
-+ * RDO itself sits 300 mA over the setpoint (C3 rev 2b): regulated to the RDO by
-+ * voltage, the source was one load spike away from its current limit, and the
-+ * pump stopped through its 2:1 window (F7a attempts 1 and 3). 160 mV of upward
++ * RDO itself sits 500 mA over the setpoint (C3 rev 2b, 2e): regulated to the
++ * RDO by voltage, the source was one load spike away from its current limit,
++ * and the pump stopped through its 2:1 window (F7a attempts 1 and 3); at
++ * 300 mA a UI-sized load step still reached the limit, the source folded and
++ * the pump fell through the low side of the window (attempt 6, with the
++ * source's PD Alert as the witness). 160 mV of upward
 + * steps that raise the current by less than 50 mA mean the source is
 + * current-limited (or the drop ate the steps): the request is held. The
 + * request never goes below twice the battery voltage plus 100 mV. A switching
@@ -277,7 +352,7 @@ index 8a8891b0fc96..96e95a6cc6ef 100644
  #define SC8547_DIRECT_PPS_HOLD_STEP_UV		40000
 +#define SC8547_DIRECT_PPS_HOLD_FINE_UV		20000
 +#define SC8547_DIRECT_PPS_HOLD_FINE_UA		500000
-+#define SC8547_DIRECT_PPS_RDO_MARGIN_UA		300000
++#define SC8547_DIRECT_PPS_RDO_MARGIN_UA		500000
 +/*
 + * The pump's own 2:1 window: the SC8547D stops switching once its input
 + * reaches 1.03 times twice its output (F7a, 2026-11-05: four stops at
@@ -315,7 +390,7 @@ index 8a8891b0fc96..96e95a6cc6ef 100644
  
  enum sc8547_direct_therm {
  	SC8547_DIRECT_USB_CONNECTOR,
-@@ -187,7 +230,7 @@ int sc8547_direct_regulate_target_ua(int limit_ua, int *taper_ua, int vbat_uv,
+@@ -187,7 +233,7 @@ int sc8547_direct_regulate_target_ua(int limit_ua, int *taper_ua, int vbat_uv,
  int sc8547_direct_running_ok(const struct sc8547_sample *main,
  			     const struct sc8547_sample *second, int vbat_uv,
  			     int limit_ua, bool second_on, bool dual,
@@ -324,7 +399,7 @@ index 8a8891b0fc96..96e95a6cc6ef 100644
  bool sc8547_direct_second_join(const struct sc8547_sample *main,
  			       const struct sc8547_sample *second);
  bool sc8547_direct_second_shared(const struct sc8547_sample *main,
-@@ -464,22 +507,38 @@ static inline int sc8547_direct_pps_sweep_uv(int sent_uv, int target_uv)
+@@ -464,22 +510,38 @@ static inline int sc8547_direct_pps_sweep_uv(int sent_uv, int target_uv)
  	return max(sent_uv - SC8547_DIRECT_PPS_SWEEP_UV, target_uv);
  }
  
@@ -371,7 +446,7 @@ index 8a8891b0fc96..96e95a6cc6ef 100644
  	else
  		*step_uv = 0;
  	return 0;
-@@ -513,14 +572,19 @@ static inline int sc8547_direct_pps_hold_request_uv(int sent_uv, int step_uv, in
+@@ -513,14 +575,19 @@ static inline int sc8547_direct_pps_hold_request_uv(int sent_uv, int step_uv, in
  
  /**
   * sc8547_direct_pps_stalled() - the source is current-limited at the RDO
@@ -395,7 +470,7 @@ index 8a8891b0fc96..96e95a6cc6ef 100644
  	       rise_ua < SC8547_DIRECT_PPS_STALL_RISE_UA;
  }
  
-@@ -536,4 +600,103 @@ static inline bool sc8547_direct_pps_pump_idle(int ibus_ua, bool switching)
+@@ -536,4 +603,104 @@ static inline bool sc8547_direct_pps_pump_idle(int ibus_ua, bool switching)
  	return switching && ibus_ua < SC8547_DIRECT_PPS_PUMP_IDLE_UA;
  }
  
@@ -481,12 +556,13 @@ index 8a8891b0fc96..96e95a6cc6ef 100644
 + * @apdo_max_ua: the object's maximum current
 + * @single: only the main pump carries the session
 + *
-+ * The source's current limit is the RDO: 300 mA over the setpoint, so that a
++ * The source's current limit is the RDO: 500 mA over the setpoint, so that a
 + * load spike at the pumps' output (a 2:1 pump doubles it at its input) does
 + * not put the source into current-limit mode and the pump out of its 2:1
 + * window (F7a attempts 1 and 3, 2026-11-05: the pump stopped on spikes to
-+ * 3.25 A with the RDO at 3.0 A). Bounded by the object and the pumps'
-+ * maximum, on the source's 50 mA.
++ * 3.25 A with the RDO at 3.0 A; attempt 6: a UI wake spiked past a 2.8 A RDO
++ * from 2.47 A). Bounded by the object and the pumps' maximum, on the
++ * source's 50 mA.
 + *
 + * Return: the RDO current.
 + */
@@ -500,7 +576,7 @@ index 8a8891b0fc96..96e95a6cc6ef 100644
 +
  #endif
 diff --git a/drivers/power/supply/sc8547_direct_policy_test.c b/drivers/power/supply/sc8547_direct_policy_test.c
-index d962ebcd05d6..fcdf4ec735ac 100644
+index d962ebcd05d6..7a355951bd40 100644
 --- a/drivers/power/supply/sc8547_direct_policy_test.c
 +++ b/drivers/power/supply/sc8547_direct_policy_test.c
 @@ -469,22 +469,22 @@ static const struct sc8547_sample main_running = {
@@ -815,7 +891,7 @@ index d962ebcd05d6..fcdf4ec735ac 100644
  	KUNIT_EXPECT_EQ(test, disagree, 2U);
  }
  
-@@ -1073,20 +1112,37 @@ static void sc8547_direct_test_pps_hold(struct kunit *test)
+@@ -1073,20 +1112,38 @@ static void sc8547_direct_test_pps_hold(struct kunit *test)
  	int step = 99;
  
  	/*
@@ -851,17 +927,18 @@ index d962ebcd05d6..fcdf4ec735ac 100644
 +			-ERANGE);
 +	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_over_rdo(1300001, 1000000));
 +	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_over_rdo(1300000, 1000000));
-+	/* The RDO: 300 mA over the setpoint, within the object and the pumps, on 50 mA. */
++	/* The RDO: 500 mA over the setpoint, within the object and the pumps, on 50 mA. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(2500000, 5000000, true), 3000000);
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(3000000, 5000000, true), 3300000);
-+	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(1500000, 5000000, true), 1800000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(1500000, 5000000, true), 2000000);
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(3000000, 3100000, true), 3100000);
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(5000000, 5000000, false), 5000000);
-+	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(6200000, 7000000, false), 6500000);
-+	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(2975000, 5000000, true), 3250000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(6200000, 7000000, false), 6600000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(2475000, 5000000, true), 2950000);
  	/* The request within the floor (2·VBAT + 100 mV) and the cap, which binds last. */
  	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_request_floor_uv(3950000), 8000000);
  	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_request_uv(8000000, 40000, 8000000, 9500000),
-@@ -1097,16 +1153,88 @@ static void sc8547_direct_test_pps_hold(struct kunit *test)
+@@ -1097,16 +1154,88 @@ static void sc8547_direct_test_pps_hold(struct kunit *test)
  			9500000);
  	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_request_uv(9480000, 40000, 9600000, 9500000),
  			9500000);
@@ -954,7 +1031,7 @@ index d962ebcd05d6..fcdf4ec735ac 100644
  static struct kunit_case sc8547_direct_test_cases[] = {
  	KUNIT_CASE(sc8547_direct_test_constants),
  	KUNIT_CASE(sc8547_direct_test_scale),
-@@ -1133,6 +1261,8 @@ static struct kunit_case sc8547_direct_test_cases[] = {
+@@ -1133,6 +1262,8 @@ static struct kunit_case sc8547_direct_test_cases[] = {
  	KUNIT_CASE(sc8547_direct_test_pps_attempts),
  	KUNIT_CASE(sc8547_direct_test_pps_sweep),
  	KUNIT_CASE(sc8547_direct_test_pps_hold),
@@ -964,7 +1041,7 @@ index d962ebcd05d6..fcdf4ec735ac 100644
  };
  
 diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
-index f2aa9071bdd1..9ba84dad88a5 100644
+index f2aa9071bdd1..ca6acf6feda3 100644
 --- a/drivers/power/supply/sc8547_pps.c
 +++ b/drivers/power/supply/sc8547_pps.c
 @@ -22,6 +22,7 @@
@@ -975,7 +1052,7 @@ index f2aa9071bdd1..9ba84dad88a5 100644
  #include <linux/minmax.h>
  #include <linux/mutex.h>
  #include <linux/power/sc8547.h>
-@@ -67,8 +68,9 @@
+@@ -67,8 +68,12 @@
  #define SVOOC_PPS_HOLD_MAX_MS	600000
  #define SVOOC_PPS_DELTA_UV	150000
  #define SVOOC_PPS_DELTA_ALT_UV	450000
@@ -984,10 +1061,13 @@ index f2aa9071bdd1..9ba84dad88a5 100644
 +/* Retries after a protocol stop, on one attach; a lift that ran out of time gets one. */
 +#define SVOOC_PPS_RETRIES	3
 +#define SVOOC_PPS_LIFT_RETRIES	1
++/* Soft stops of the main pump started again within the session: so many in a window. */
++#define SVOOC_PPS_RESTARTS	6
++#define SVOOC_PPS_RESTART_WINDOW_MS	600000
  /* The only start current this build switches a pump at: the RDO of the entry. */
  #define SVOOC_PPS_SWITCH_UA	SVOOC_PPS_ENTRY_UA
  /* The bench stall of the main pump's samples, at most. */
-@@ -109,12 +111,21 @@
+@@ -109,12 +114,26 @@
   * @switch_ua: the RDO current the main pump is enabled at after the hold,
   *	from debugfs; 0 keeps the pumps off (the C1 flights).
   * @enable: the slow worker is to enable the main pump.
@@ -1007,10 +1087,15 @@ index f2aa9071bdd1..9ba84dad88a5 100644
 + * @cur_steps: changes of the request current.
 + * @window_steps: polls at which the pump's 2:1 window, not its current, set the step.
 + * @window_said: the window has been reported once this session.
++ * @restarts: soft stops of the main pump started again this session.
++ * @restarts_in_window: of them, in the current window.
++ * @restart_window: when the current window began.
++ * @relift: the lift is a restart: no hold, the RDO kept.
++ * @stop_pump: the slow worker is to see the main pump off before the lift.
   * @landed_uv: the lift target when the lift landed; the sweep's floor.
   * @bat_at: when @sv->bat was last read by the slow worker.
   * @usb_at: when the supply was last read.
-@@ -183,11 +194,19 @@ struct svooc_pps {
+@@ -183,11 +202,24 @@ struct svooc_pps {
  	int switch_ua;
  	bool enable;
  	unsigned int up_steps;
@@ -1027,10 +1112,15 @@ index f2aa9071bdd1..9ba84dad88a5 100644
 +	unsigned int cur_steps;
 +	unsigned int window_steps;
 +	bool window_said;
++	unsigned int restarts;
++	unsigned int restarts_in_window;
++	unsigned long restart_window;
++	bool relift;
++	bool stop_pump;
  	int landed_uv;
  	unsigned long bat_at;
  	unsigned long usb_at;
-@@ -272,6 +291,14 @@ static int svooc_pps_request(struct sc8547_svooc *sv, int uv)
+@@ -272,6 +304,14 @@ static int svooc_pps_request(struct sc8547_svooc *sv, int uv)
  	return power_supply_set_property(sv->usb, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
  }
  
@@ -1045,7 +1135,7 @@ index f2aa9071bdd1..9ba84dad88a5 100644
  /*
   * The source stays refused, and its attempts counted, until it has been
   * gone for two seconds: a source that resets on every attempt would
-@@ -390,11 +417,18 @@ static int svooc_pps_setup(struct sc8547_svooc *sv)
+@@ -390,11 +430,23 @@ static int svooc_pps_setup(struct sc8547_svooc *sv)
  	p->cap_warned = false;
  	p->enable = false;
  	p->up_steps = 0;
@@ -1061,10 +1151,24 @@ index f2aa9071bdd1..9ba84dad88a5 100644
 +	p->cur_steps = 0;
 +	p->window_steps = 0;
 +	p->window_said = false;
++	p->restarts = 0;
++	p->restarts_in_window = 0;
++	p->restart_window = jiffies;
++	p->relift = false;
++	p->stop_pump = false;
  	p->landed_uv = 0;
  	p->usb_online = SVOOC_PPS_FIXED_ONLINE;
  	p->usb_at = jiffies;
-@@ -577,10 +611,10 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -541,7 +593,7 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+ 	    sc8547_direct_pps_lift_failed(p->overshoots, jiffies_to_msecs(now - p->lift_since)))
+ 		return -ETIMEDOUT;
+ 	if (sv->state == SVOOC_PPS_HOLD &&
+-	    time_after_eq(now, p->hold_since + msecs_to_jiffies(p->hold_ms))) {
++	    time_after_eq(now, p->hold_since + msecs_to_jiffies(p->relift ? 0 : p->hold_ms))) {
+ 		if (!p->switch_ua)
+ 			return 1;
+ 		/*
+@@ -577,10 +629,10 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  		 * second of it, as the shared rule does, and the law's -40 mV band
  		 * answers first at the poll.
  		 */
@@ -1077,7 +1181,7 @@ index f2aa9071bdd1..9ba84dad88a5 100644
  				return -ERANGE;
  			}
  		} else {
-@@ -636,16 +670,55 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -636,16 +688,55 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  		}
  		if (sv->state != SVOOC_RUNNING)
  			return 0;
@@ -1135,7 +1239,7 @@ index f2aa9071bdd1..9ba84dad88a5 100644
  				p->stalled = true;
  				dev_info(sv->dev, "PD PPS source current-limited at %d uA: request held at %d mV\n",
  					 m->ibus_ua, p->sent_uv / 1000);
-@@ -653,6 +726,7 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -653,6 +744,7 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  			}
  		} else {
  			p->up_steps = 0;
@@ -1143,17 +1247,27 @@ index f2aa9071bdd1..9ba84dad88a5 100644
  			p->stalled = false;
  		}
  		if (!step)
-@@ -754,7 +828,8 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -754,7 +846,9 @@ static void svooc_pps_work(struct work_struct *work)
  	enum svooc_state state;
  	bool suspend = false, read_bat = false, read_usb = false, write = false;
  	bool read_regs = false, regs_read = false, enter = false, enable = false;
 -	int online = 0, usb_uv = 0, usb_ua = 0, req_uv = 0, min_uv, max_uv, max_ua;
++	bool stop_pump = false;
 +	bool write_ua = false;
 +	int online = 0, usb_uv = 0, usb_ua = 0, req_uv = 0, req_ua = 0, min_uv, max_uv, max_ua;
  	unsigned int delay = SVOOC_PPS_BAT_MS;
  	int ret = 0, entry;
  
-@@ -782,6 +857,11 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -774,6 +868,8 @@ static void svooc_pps_work(struct work_struct *work)
+ 		p->read_regs = false;
+ 		enable = p->enable;
+ 		p->enable = false;
++		stop_pump = p->stop_pump;
++		p->stop_pump = false;
+ 		if (!p->writing && (p->req_uv != p->sent_uv || p->nudge ||
+ 				    time_after_eq(jiffies, p->alive_at +
+ 						  msecs_to_jiffies(SVOOC_PPS_KEEPALIVE_MS)))) {
+@@ -782,6 +878,11 @@ static void svooc_pps_work(struct work_struct *work)
  			p->nudge = false;
  			p->writing = true;
  			p->write_at = jiffies;
@@ -1165,7 +1279,7 @@ index f2aa9071bdd1..9ba84dad88a5 100644
  		}
  	}
  	mutex_unlock(&sv->lock);
-@@ -810,6 +890,30 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -810,8 +911,39 @@ static void svooc_pps_work(struct work_struct *work)
  			goto stop;
  		mutex_unlock(&sv->lock);
  	}
@@ -1194,9 +1308,25 @@ index f2aa9071bdd1..9ba84dad88a5 100644
 +		mutex_unlock(&sv->lock);
 +	}
  
- 	if (suspend)
+-	if (suspend)
++	/* A restart: the stopped pump is seen off, its limits kept, before the lift. */
++	if (stop_pump) {
++		ret = sc8547_stop(sv->main);
++		if (ret)
++			dev_warn(sv->dev, "PD PPS cannot stop the main pump for a restart: %d\n",
++				 ret);
++	}
++	if (!ret && suspend)
  		ret = svooc_set_input(sv, true);
-@@ -849,9 +953,12 @@ static void svooc_pps_work(struct work_struct *work)
+ 	if (!ret && read_usb)
+ 		ret = svooc_pps_read_usb(sv, &online, &usb_uv, &usb_ua);
+@@ -844,14 +976,18 @@ static void svooc_pps_work(struct work_struct *work)
+ 	if (enable) {
+ 		sv->state = SVOOC_STARTING;
+ 		sv->enabled_at = jiffies;
++		p->relift = false;
+ 		sv->applied_ua = p->req_ua;
+ 		sv->pending_ua = 0;
  		sv->change = false;
  		sv->second_held = true;
  		p->up_steps = 0;
@@ -1209,7 +1339,7 @@ index f2aa9071bdd1..9ba84dad88a5 100644
  		dev_info(sv->dev, "PD PPS main pump enabled at %d mV with the RDO at %d mA\n",
  			 p->sent_uv / 1000, p->req_ua / 1000);
  	}
-@@ -1183,14 +1290,27 @@ static int svooc_pps_release(struct sc8547_svooc *sv)
+@@ -1183,14 +1319,75 @@ static int svooc_pps_release(struct sc8547_svooc *sv)
  	return 0;
  }
  
@@ -1223,10 +1353,6 @@ index f2aa9071bdd1..9ba84dad88a5 100644
  static bool svooc_pps_retry(struct sc8547_svooc *sv)
  {
  	struct svooc_pps *p = sv->pps;
--
--	return sv->error == -ETIMEDOUT && sv->stopped_in == SVOOC_PPS_LIFT &&
--	       sv->retries < SVOOC_PPS_RETRIES && !p->refused &&
--	       !sc8547_direct_pps_attempts_refused(p->attempts);
 +	unsigned int allowed;
 +
 +	if (sv->stopped_in < SVOOC_PPS_LIFT || p->refused ||
@@ -1239,22 +1365,100 @@ index f2aa9071bdd1..9ba84dad88a5 100644
 +	else
 +		return false;
 +	return sv->retries < allowed;
++}
++
++/*
++ * Under the lock, from the tick: the main pump stopped switching in RUNNING
++ * with no fault latched - its own VBUS comparators at 1.03 x 2 VOUT, after a
++ * load step at the output raised the ratio (F7a attempts 1-8, 2026-11-05: a
++ * 2:1 pump fed from a voltage source answers a sag of its output with more
++ * input current, and from a steady 1.023 the ceiling is 30 mV of sag away).
++ * The factory driver neither disarms the comparators nor starts the pump
++ * again; its session ends on 5 V. Here the session lifts the bus again: the
++ * request comes down into the lift window, the pump's registers are read,
++ * the enable condition checked, the pump started and the voltage law climbs
++ * back, the RDO kept. So many times in a window, then the stop stands.
++ */
++static int svooc_pps_restart(struct sc8547_svooc *sv)
++{
++	struct svooc_pps *p = sv->pps;
++	const struct sc8547_sample *m = &sv->sample[0];
++	unsigned long now = jiffies;
+ 
+-	return sv->error == -ETIMEDOUT && sv->stopped_in == SVOOC_PPS_LIFT &&
+-	       sv->retries < SVOOC_PPS_RETRIES && !p->refused &&
+-	       !sc8547_direct_pps_attempts_refused(p->attempts);
++	if (time_after(now, p->restart_window +
++			    msecs_to_jiffies(SVOOC_PPS_RESTART_WINDOW_MS))) {
++		p->restart_window = now;
++		p->restarts_in_window = 0;
++	}
++	if (p->restarts_in_window >= SVOOC_PPS_RESTARTS)
++		return -EIO;
++	p->restarts_in_window++;
++	p->restarts++;
++	dev_info(sv->dev,
++		 "PD PPS pump stopped by its window: status %02x, %d uA, %d uV over 2 x %d uV; restart %u, lifting again from %d mV\n",
++		 m->status, m->ibus_ua, m->vbus_uv, m->vout_uv, p->restarts, p->sent_uv / 1000);
++	sv->state = SVOOC_PPS_LIFT;
++	/* The lift's clock, for the shared identify timeout. */
++	sv->started = now;
++	p->lift_since = now;
++	p->overshoots = 0;
++	p->above = false;
++	p->nudges = 0;
++	p->landed_uv = 0;
++	p->lifted = false;
++	p->read_regs = false;
++	p->enable = false;
++	p->regs = (struct sc8547_status){};
++	p->relift = true;
++	p->stop_pump = true;
++	mod_delayed_work(system_highpri_wq, &p->work, 0);
++	return 0;
  }
  
  /* The buck may be seen idle anywhere from 4.5 V to the 9.5 V cap. */
-@@ -1475,4 +1595,7 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
+@@ -1208,6 +1405,7 @@ static const struct svooc_adapter_ops svooc_pps_ops = {
+ 	.change = svooc_pps_change,
+ 	.release = svooc_pps_release,
+ 	.retry = svooc_pps_retry,
++	.restart = svooc_pps_restart,
+ };
+ 
+ static ssize_t svooc_pps_protocols_read(struct file *file, char __user *buf, size_t count,
+@@ -1475,4 +1673,8 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
  	seq_printf(s, "pps switch %d uA hold-steps %u up-steps %u stalled %d idle-polls %u over-ticks %u stall %s\n",
  		   p->switch_ua, p->hold_steps, p->up_steps, p->stalled, p->idle_polls, p->over_ticks,
  		   sv->stall_until && time_before(now, sv->stall_until) ? "on" : "off");
-+	seq_printf(s, "pps law target %d uA rdo %d uA sent %d uA arrived %d cur-steps %u window-steps %u ramp %s\n",
++	seq_printf(s, "pps law target %d uA rdo %d uA sent %d uA arrived %d cur-steps %u window-steps %u restarts %u ramp %s\n",
 +		   p->target_ua, p->rdo_ua, p->sent_ua, p->arrived, p->cur_steps, p->window_steps,
++		   p->restarts,
 +		   p->arrived && time_before(now, p->ramp_after) ? "waiting" : "open");
  }
 diff --git a/drivers/power/supply/sc8547_svooc.h b/drivers/power/supply/sc8547_svooc.h
-index a952cdd43a07..350adf131e4c 100644
+index a952cdd43a07..3949ae3bab43 100644
 --- a/drivers/power/supply/sc8547_svooc.h
 +++ b/drivers/power/supply/sc8547_svooc.h
-@@ -132,6 +132,9 @@ struct sc8547_svooc {
+@@ -82,6 +82,9 @@ struct sc8547_svooc;
+  *	for as long as the back-end wants the input held.
+  * @retry: whether the failed session just finished may be tried again while
+  *	the adapter stays plugged in.
++ * @restart: RUNNING, the main pump stopped switching with no fault latched:
++ *	0 when the back-end takes it as a soft stop, lifting the bus and starting
++ *	the pump again within the session; else the stop stands.
+  */
+ struct svooc_adapter_ops {
+ 	const char *name;
+@@ -101,6 +104,7 @@ struct svooc_adapter_ops {
+ 	int (*restore)(struct sc8547_svooc *sv);
+ 	int (*release)(struct sc8547_svooc *sv);
+ 	bool (*retry)(struct sc8547_svooc *sv);
++	int (*restart)(struct sc8547_svooc *sv);
+ };
+ 
+ struct sc8547_svooc {
+@@ -132,6 +136,9 @@ struct sc8547_svooc {
  	struct sc8547_sample sample[2];
  	struct sc8547_direct_battery bat;
  	int therm_mc[SC8547_DIRECT_THERMS];
@@ -1264,7 +1468,7 @@ index a952cdd43a07..350adf131e4c 100644
  	unsigned long plugged_at;
  	unsigned long started;
  	unsigned long last_rx;
-@@ -152,6 +155,7 @@ struct sc8547_svooc {
+@@ -152,6 +159,7 @@ struct sc8547_svooc {
  	unsigned int worst_us;
  	unsigned int quiet;
  	unsigned int disagree;
@@ -1272,7 +1476,7 @@ index a952cdd43a07..350adf131e4c 100644
  	int limit_ua;
  	int taper_ua;
  	int target_ua;
-@@ -199,6 +203,7 @@ struct sc8547_svooc {
+@@ -199,6 +207,7 @@ struct sc8547_svooc {
  int svooc_get(struct power_supply *psy, enum power_supply_property prop, int *value);
  int svooc_set_input(struct sc8547_svooc *sv, bool suspend);
  int svooc_read_battery(struct sc8547_svooc *sv, struct sc8547_direct_battery *bat);
@@ -1281,7 +1485,7 @@ index a952cdd43a07..350adf131e4c 100644
  void svooc_stop_locked(struct sc8547_svooc *sv, int error);
  
 diff --git a/drivers/power/supply/sc8547_svooc_core.c b/drivers/power/supply/sc8547_svooc_core.c
-index 075ed874619f..70f43ef3f313 100644
+index 075ed874619f..d57e91421fb7 100644
 --- a/drivers/power/supply/sc8547_svooc_core.c
 +++ b/drivers/power/supply/sc8547_svooc_core.c
 @@ -106,6 +106,12 @@
@@ -1360,7 +1564,22 @@ index 075ed874619f..70f43ef3f313 100644
  	for (i = 0; i < SC8547_DIRECT_THERMS; i++)
  		if (sv->therm_mc[i] >= sc8547_direct_therm_limits[i].hard)
  			return -ERANGE;
-@@ -1023,7 +1046,7 @@ static void svooc_tick(struct sc8547_svooc *sv)
+@@ -1010,6 +1033,14 @@ static int svooc_check(struct sc8547_svooc *sv)
+ 	}
+ 	if (sv->state == SVOOC_STARTING || sv->state == SVOOC_RUNNING) {
+ 		i = svooc_check_running(sv);
++		/*
++		 * A pump that stopped on its own, no fault latched: the back-end
++		 * may take it as a soft stop and start it again within the session.
++		 */
++		if (i == -EIO && sv->state == SVOOC_RUNNING && sv->ops->restart &&
++		    sv->sample[0].health == POWER_SUPPLY_HEALTH_GOOD &&
++		    !sv->ops->restart(sv))
++			return 0;
+ 		if (i && (sv->state == SVOOC_RUNNING || sv->sample[0].switching))
+ 			return i;
+ 	}
+@@ -1023,7 +1054,7 @@ static void svooc_tick(struct sc8547_svooc *sv)
  	int therm[SC8547_DIRECT_THERMS], usb_ua = 0, usb_uv = 0, online = 0;
  	bool read_main, read_bat, read_therm, read_usb, suspend = false, changed;
  	bool second_fault = false;
@@ -1369,7 +1588,7 @@ index 075ed874619f..70f43ef3f313 100644
  	enum svooc_state state;
  	bool slow;
  	int ret;
-@@ -1057,8 +1080,12 @@ static void svooc_tick(struct sc8547_svooc *sv)
+@@ -1057,8 +1088,12 @@ static void svooc_tick(struct sc8547_svooc *sv)
  	}
  	if (!ret && read_bat)
  		ret = svooc_read_battery(sv, &bat);
@@ -1384,7 +1603,7 @@ index 075ed874619f..70f43ef3f313 100644
  	if (!ret && read_usb) {
  		ret = svooc_get(sv->usb, POWER_SUPPLY_PROP_ONLINE, &online);
  		if (!ret)
-@@ -1086,8 +1113,14 @@ static void svooc_tick(struct sc8547_svooc *sv)
+@@ -1086,8 +1121,14 @@ static void svooc_tick(struct sc8547_svooc *sv)
  	}
  	if (read_bat)
  		sv->bat = bat;
