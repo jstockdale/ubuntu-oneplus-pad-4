@@ -52,10 +52,10 @@ Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
 ---
  drivers/power/supply/sc8547_direct_policy.h   |  91 +++++++
  .../power/supply/sc8547_direct_policy_test.c  |  40 ++++
- drivers/power/supply/sc8547_pps.c             | 222 +++++++++++++++++-
+ drivers/power/supply/sc8547_pps.c             | 225 +++++++++++++++++-
  drivers/power/supply/sc8547_svooc.h           |   2 +
  drivers/power/supply/sc8547_svooc_core.c      |  13 +-
- 5 files changed, 355 insertions(+), 13 deletions(-)
+ 5 files changed, 358 insertions(+), 13 deletions(-)
 
 diff --git a/drivers/power/supply/sc8547_direct_policy.h b/drivers/power/supply/sc8547_direct_policy.h
 index ca4ddd772587..8a8891b0fc96 100644
@@ -223,7 +223,7 @@ index 9abe29b9c138..d962ebcd05d6 100644
  };
  
 diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
-index 441ca443880b..c03e31108cf9 100644
+index 441ca443880b..f2aa9071bdd1 100644
 --- a/drivers/power/supply/sc8547_pps.c
 +++ b/drivers/power/supply/sc8547_pps.c
 @@ -69,6 +69,12 @@
@@ -324,7 +324,7 @@ index 441ca443880b..c03e31108cf9 100644
  	       m->vbus_uv < SC8547_DIRECT_PPS_LOST_UV;
  	if (lost)
  		return -ENOLINK;
-@@ -509,8 +541,49 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -509,8 +541,52 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  	    sc8547_direct_pps_lift_failed(p->overshoots, jiffies_to_msecs(now - p->lift_since)))
  		return -ETIMEDOUT;
  	if (sv->state == SVOOC_PPS_HOLD &&
@@ -344,7 +344,10 @@ index 441ca443880b..c03e31108cf9 100644
 +					 p->regs.status);
 +				return -EPROTO;
 +			}
-+			if (sc8547_direct_pps_lift_step(m->vbus_uv, p->landed_uv)) {
++			/* Half a law step of ADC noise either side (F6 run 3: 1.25 mV under the floor). */
++			if (m->vbus_uv < p->landed_uv - SC8547_DIRECT_PPS_HOLD_STEP_UV / 2 ||
++			    m->vbus_uv > p->landed_uv + SC8547_DIRECT_PPS_LIFT_WINDOW_UV +
++					  SC8547_DIRECT_PPS_HOLD_STEP_UV / 2) {
 +				dev_warn(sv->dev, "PD PPS bus %d uV left the lift window of %d mV: not enabled\n",
 +					 m->vbus_uv, p->landed_uv / 1000);
 +				return -EPROTO;
@@ -376,7 +379,7 @@ index 441ca443880b..c03e31108cf9 100644
  
  	if (time_before(now, p->poll_at + msecs_to_jiffies(SVOOC_PPS_POLL_MS)))
  		return 0;
-@@ -548,6 +621,48 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -548,6 +624,48 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  		return 0;
  	}
  
@@ -425,7 +428,7 @@ index 441ca443880b..c03e31108cf9 100644
  	if (sv->state == SVOOC_PPS_LIFT) {
  		target = sc8547_direct_pps_lift_target_uv(sv->bat.uv, p->delta_uv);
  		step = sc8547_direct_pps_lift_step(m->vbus_uv, target);
-@@ -604,10 +719,11 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -604,10 +722,11 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  	return 0;
  }
  
@@ -439,7 +442,7 @@ index 441ca443880b..c03e31108cf9 100644
  }
  
  static int svooc_pps_change(struct sc8547_svooc *sv, int ua)
-@@ -634,7 +750,7 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -634,7 +753,7 @@ static void svooc_pps_work(struct work_struct *work)
  	struct sc8547_status regs;
  	enum svooc_state state;
  	bool suspend = false, read_bat = false, read_usb = false, write = false;
@@ -448,7 +451,7 @@ index 441ca443880b..c03e31108cf9 100644
  	int online = 0, usb_uv = 0, usb_ua = 0, req_uv = 0, min_uv, max_uv, max_ua;
  	unsigned int delay = SVOOC_PPS_BAT_MS;
  	int ret = 0, entry;
-@@ -653,6 +769,8 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -653,6 +772,8 @@ static void svooc_pps_work(struct work_struct *work)
  		read_usb = time_after_eq(jiffies, p->usb_at + msecs_to_jiffies(SVOOC_PPS_USB_MS));
  		read_regs = p->read_regs;
  		p->read_regs = false;
@@ -457,7 +460,7 @@ index 441ca443880b..c03e31108cf9 100644
  		if (!p->writing && (p->req_uv != p->sent_uv || p->nudge ||
  				    time_after_eq(jiffies, p->alive_at +
  						  msecs_to_jiffies(SVOOC_PPS_KEEPALIVE_MS)))) {
-@@ -701,6 +819,12 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -701,6 +822,12 @@ static void svooc_pps_work(struct work_struct *work)
  		ret = sc8547_read_status(sv->main, &regs);
  		regs_read = !ret || ret == -EIO;
  	}
@@ -470,7 +473,7 @@ index 441ca443880b..c03e31108cf9 100644
  
  	mutex_lock(&sv->lock);
  	if (!svooc_pps_session(sv))
-@@ -714,6 +838,20 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -714,6 +841,20 @@ static void svooc_pps_work(struct work_struct *work)
  	}
  	if (ret)
  		goto stop;
@@ -491,7 +494,7 @@ index 441ca443880b..c03e31108cf9 100644
  	if (suspend) {
  		p->suspended = true;
  		sv->ack_deadline = jiffies + msecs_to_jiffies(SVOOC_BUCK_MS);
-@@ -1201,6 +1339,65 @@ static int svooc_pps_sweep_set(void *data, u64 val)
+@@ -1201,6 +1342,65 @@ static int svooc_pps_sweep_set(void *data, u64 val)
  DEFINE_DEBUGFS_ATTRIBUTE(svooc_pps_sweep_fops, svooc_pps_sweep_get, svooc_pps_sweep_set,
  			 "%llu\n");
  
@@ -557,7 +560,7 @@ index 441ca443880b..c03e31108cf9 100644
  int svooc_pps_init(struct sc8547_svooc *sv)
  {
  	struct svooc_pps *p;
-@@ -1228,6 +1425,8 @@ void svooc_pps_debugfs(struct sc8547_svooc *sv)
+@@ -1228,6 +1428,8 @@ void svooc_pps_debugfs(struct sc8547_svooc *sv)
  				   &svooc_pps_delta_fops);
  	debugfs_create_file_unsafe("hold_ms", 0644, sv->debugfs, sv, &svooc_pps_hold_fops);
  	debugfs_create_file_unsafe("sweep_uv", 0644, sv->debugfs, sv, &svooc_pps_sweep_fops);
@@ -566,7 +569,7 @@ index 441ca443880b..c03e31108cf9 100644
  }
  
  /*
-@@ -1270,4 +1469,7 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
+@@ -1270,4 +1472,7 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
  	seq_printf(s, "pps lift %s status %02x protection %02x ocp %02x exit round %u held %d pump stuck %d\n",
  		   p->lifted ? "done" : "not done", p->regs.status, p->regs.protection,
  		   p->regs.ibus_ocp, p->exit_round, p->held, sv->pump_stuck);
