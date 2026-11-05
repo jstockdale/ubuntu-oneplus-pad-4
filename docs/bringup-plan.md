@@ -425,7 +425,7 @@ K — pogo keyboard — **first contact 2026-11-04 19:43–20:08 on the flashed 
    off at the blank, back on touch, the Quick Settings slider present), the legends are mapped by a hwdb in device 0.2.35
    (Esc arrives as AC Back, mic key F13, padlock F24, Fn as Help with the Fn layer applied in the dock; the touchpad key is
    a toggle inside the dock reporting its new state as F16/F17 plus a synthetic F18 on a touch of the disabled pad →
-   XF86TouchpadOff/On), and the padlock locks (XF86ScreenSaver added to this GNOME's Super+L-only binding).
+   XF86TouchpadOff/On), and the padlock locks once it sends KEY_SCREENSAVER — mutter 50.1 resolves 'XF86ScreenSaver' case-insensitively onto libxkbcommon 1.13's XF86Screensaver, a mutter bug to report.
    Owed: a reboot census with the autoload (kernel #49 bakes 0091–0097 in), sleep/wake with the dock, bindings for the
    AI key and the square-with-wave key. Original rung text:
    (the OnePlus Pad 4 Smart Keyboard, arrived 2026-11-04;

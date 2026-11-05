@@ -11,7 +11,8 @@
 #   Esc (top-left)             AC Back  (0x0224, idx 5) Escape
 #   F3  microphone             F13      (usage 0x68)   mic mute
 #   F4  touchpad (slashed pad) see below               touchpad off / on
-#   F6  padlock                F24      (usage 0x73)   lock screen
+#   F6  padlock                F24      (usage 0x73)   lock screen (see
+#                                                      the note below)
 #   Fn                         Help     (usage 0x75)   Fn (inert; the dock
 #                                                      applies the Fn layer
 #                                                      itself: Fn+Esc = Esc,
@@ -29,6 +30,18 @@
 # (a plain toggle mapping took four presses to come round: flight sheet
 # 47, 2026-11-04 21:00).
 #
+# The padlock is KEY_SCREENSAVER, not the classic KEY_SCREENLOCK (KEY_COFFEE):
+# GNOME binds the lock to the accelerator name "XF86ScreenSaver", and mutter
+# (50.1) resolves accelerator names case-insensitively through libxkbcommon.
+# libxkbcommon 1.13 also has "XF86Screensaver", the keysym of the kernel's
+# KEY_SCREENSAVER (0x10081245, lower-case s), and the case-insensitive lookup
+# returns that one, so the binding only ever matches a KEY_SCREENSAVER
+# keycode; a KEY_SCREENLOCK press (XF86ScreenSaver, 0x1008ff2d) is forwarded
+# to the focused application and locks nothing (2026-11-04, Pad 4: GNOME
+# Settings showed "ScreenSaver" as the pressed key, no lock; mutter bug to
+# report, meta-accel-parse.c). Sending the keycode mutter is listening for
+# makes the stock binding work and needs no GNOME change.
+#
 # F1/F2 (brightness), F5 (Print, the screenshot legend), F7–F12 (media and
 # volume), Backspace and Delete arrive right. The AI key is KEY_PROPS and
 # gets no default binding.
@@ -38,5 +51,5 @@ evdev:input:b0019v22D9p3869*
  KEYBOARD_KEY_6b=touchpad_off
  KEYBOARD_KEY_6c=touchpad_on
  KEYBOARD_KEY_6d=touchpad_off
- KEYBOARD_KEY_73=screenlock
+ KEYBOARD_KEY_73=screensaver
  KEYBOARD_KEY_75=fn

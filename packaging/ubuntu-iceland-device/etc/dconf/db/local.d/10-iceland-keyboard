@@ -1,8 +1,0 @@
-# SPDX-License-Identifier: BSD-3-Clause
-# Smart Keyboard (0.2.35): the padlock key arrives as KEY_SCREENLOCK
-# (XF86ScreenSaver) through 70-iceland-keyboard.hwdb, and this GNOME's
-# screensaver binding is only Super+L (the schema default here is
-# ['<Super>l']; 2026-11-04: ten presses reached libinput as 152 and nothing
-# locked). Bind the key as well; the user's own binding still wins.
-[org/gnome/settings-daemon/plugins/media-keys]
-screensaver=['<Super>l', 'XF86ScreenSaver']

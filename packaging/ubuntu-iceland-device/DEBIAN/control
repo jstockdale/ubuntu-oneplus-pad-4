@@ -15,8 +15,11 @@ Description: Device support for the OnePlus Pad 4 (iceland)
   * Smart Keyboard legends (0.2.35): the dock's firmware sends stock-OS
     codes for several legends (Esc arrives as AC Back, the microphone key
     as F13, the padlock as F24, Fn as Help); 70-iceland-keyboard.hwdb
-    remaps them by the driver's ids (Escape, mic mute, lock screen, an
-    inert Fn — the dock applies its own Fn layer: Fn+Esc and Fn+F1..F12
+    remaps them by the driver's ids (Escape, mic mute, KEY_SCREENSAVER for
+    the padlock — mutter 50.1 resolves GNOME's 'XF86ScreenSaver' lock
+    binding case-insensitively onto libxkbcommon 1.13's XF86Screensaver,
+    so only that keycode locks; mutter bug noted in docs/upstreaming.md —
+    an inert Fn — the dock applies its own Fn layer: Fn+Esc and Fn+F1..F12
     arrive plain). The touchpad key is a toggle inside the dock, which
     stops its own touchpad reports and sends F16 when it just disabled
     the pad, F17 when it just enabled it and a synthetic F18 when a finger
@@ -24,9 +27,7 @@ Description: Device support for the OnePlus Pad 4 (iceland)
     XF86TouchpadOn so GNOME's indicator and its send-events setting
     follow the dock (a plain toggle took four presses to come round).
     The keymap lands on the event node, so postinst rebuilds the hwdb and
-    re-triggers the dock's device subtree. The padlock key's
-    XF86ScreenSaver is not in this GNOME's screensaver binding (Super+L
-    only), so the dconf defaults add it (10-iceland-keyboard). The keyboard backlight needs
+    re-triggers the dock's device subtree. The keyboard backlight needs
     no userspace: kernel patch 0097 keeps the LED registered across
     attach and detach, because UPower and gsd-power only look for keyboard
     backlights at their own start (a hot-attached LED was invisible to
