@@ -185,7 +185,7 @@ glass in all four orientations.
 - S3 DT flight: qcom,non-secure-domain on the ADSP fastrpc node (RAM boot).
 - S4 ssccli per sensor · S5 iio-sensor-proxy + udev rule with the mount
   matrix (verify against our panel orientation on glass) · S6 GNOME
-  auto-rotation + 20-min soak · S7 ship · H1 hall/lid (0094 = Fedora 0030 rediffed by hand + 0095/0096 = their 0115/0116, written 2026-11-04, DTB verified, flies in #49; device 0.2.35 sets logind HandleLidSwitch=lock),
+  auto-rotation + 20-min soak · S7 ship · H1 hall/lid PASS on #49 (0094 = Fedora 0030 rediffed by hand + 0095/0096 = their 0115/0116; RAM boot 2026-11-04 22:10: close → lock + panel off, open → unlock prompt; device 0.2.35 sets logind HandleLidSwitch=lock),
   independent.
 - Owner's decision 2026-11-04: the full sensor path (S1–S7 + H1) is committed,
   and the SpeakerBoost engine (section SB) builds on it — S2/S3 prove the
