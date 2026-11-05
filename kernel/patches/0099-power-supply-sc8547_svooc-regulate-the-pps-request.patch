@@ -1,0 +1,413 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Thu, 5 Nov 2026 00:19:28 -0800
+Subject: [PATCH] power: supply: sc8547_svooc: regulate the PPS request
+
+With the first switching flown (F6 on the OnePlus Pad 4, 2026-11-05: 60 s at
+the 1 A start current, a cable pull with the pump on, the watchdog trip), let
+the PD PPS session ask for the current the battery, the board and the pumps
+allow, and end when it is done.
+
+The target is the shared arithmetic, the one the SuperVOOC session regulates
+by: the entry ladder by charge level, the taper from 4.40 V, the thermal
+derate with the cell's cold rows, the 55 W budget at the measured bus, all
+from the policy library; bounded here by the object's maximum current and,
+while one pump carries the session, by the single-pump 3.0 A, and rounded
+down to the source's 50 mA. The RDO's current steps toward it by distance -
+500, 300, 100 or 50 mA per 500 ms poll, down as well as up, since lowering
+the RDO is the normal way to reduce current under PD - one CURRENT_NOW
+write each, the pair re-issued by the supply; once the target has been
+reached, an increase is 100 mA at most and three seconds after the last, as
+the shared ramp does. While the RDO moves the voltage law waits; once it
+stands, the request voltage follows the measured current around the RDO as
+before, so that the source is current-limited at the RDO and the bus sits
+where the pump wants it. The shared regulate still ends the session when
+the arithmetic's target falls under 1.5 A: the taper's last step, 90 %, a
+derate. The over-RDO stop and the voltage law's band follow the current in
+force.
+
+The retry policy of the back-end: after 10 s, a lift that ran out of time is
+tried once more; a timeout, a moved or a lost contract up to three times
+while the source stays and is not refused (the attempt counter of the
+previous commit still refuses the third counted attempt); nothing after a
+thermal or window stop, a pump fault or a refusal, and nothing for a start
+that failed before a session ran.
+
+The pure pieces join the policy library with KUnit: the current law's
+ladder on both sides and at the target, the target's bounds and its
+granularity. Nothing of this commit has run on the tablet yet: F7a of the
+plan is its flight, the ramp to 3 A on one pump, a 30 min soak, and a
+reboot during a session.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ drivers/power/supply/sc8547_direct_policy.h   |  53 +++++++++
+ .../power/supply/sc8547_direct_policy_test.c  |  20 ++++
+ drivers/power/supply/sc8547_pps.c             | 111 ++++++++++++++++--
+ drivers/power/supply/sc8547_svooc.h           |   1 +
+ drivers/power/supply/sc8547_svooc_core.c      |  12 +-
+ 5 files changed, 183 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/power/supply/sc8547_direct_policy.h b/drivers/power/supply/sc8547_direct_policy.h
+index 8a8891b0fc96..ed6223054c7b 100644
+--- a/drivers/power/supply/sc8547_direct_policy.h
++++ b/drivers/power/supply/sc8547_direct_policy.h
+@@ -137,6 +137,15 @@ enum sc8547_direct_cold {
+ #define SC8547_DIRECT_PPS_STALL_RISE_UA		50000
+ #define SC8547_DIRECT_PPS_PUMP_IDLE_UA		300000
+ #define SC8547_DIRECT_PPS_PUMP_IDLE_POLLS	4
++/*
++ * The current law (C3): the RDO's current steps toward the session's target
++ * by distance, 500, 300, 100 or 50 mA per 500 ms poll, down as well as up,
++ * on the source's 50 mA granularity; once the target has been reached,
++ * increases come 100 mA every three seconds, as the shared ramp does.
++ */
++#define SC8547_DIRECT_PPS_CURRENT_STEP_UA	50000
++#define SC8547_DIRECT_PPS_RAMP_UA		100000
++#define SC8547_DIRECT_PPS_RAMP_MS		3000
+ 
+ enum sc8547_direct_therm {
+ 	SC8547_DIRECT_USB_CONNECTOR,
+@@ -536,4 +545,48 @@ static inline bool sc8547_direct_pps_pump_idle(int ibus_ua, bool switching)
+ 	return switching && ibus_ua < SC8547_DIRECT_PPS_PUMP_IDLE_UA;
+ }
+ 
++/**
++ * sc8547_direct_pps_current_step_ua() - the current law's next step of the RDO
++ * @sent_ua: the request current in force
++ * @target_ua: the session's target
++ *
++ * Return: the change, 500/300/100/50 mA by the distance left, negative
++ * downwards, 0 at the target.
++ */
++static inline int sc8547_direct_pps_current_step_ua(int sent_ua, int target_ua)
++{
++	int d = target_ua - sent_ua, a = abs(d), step;
++
++	if (!d)
++		return 0;
++	if (a >= 500000)
++		step = 500000;
++	else if (a >= 300000)
++		step = 300000;
++	else if (a >= 100000)
++		step = 100000;
++	else
++		step = SC8547_DIRECT_PPS_CURRENT_STEP_UA;
++	return d > 0 ? step : -step;
++}
++
++/**
++ * sc8547_direct_pps_target_ua() - the session's current target under PD PPS
++ * @regulate_ua: the shared arithmetic's target (entry ladder, taper, thermal,
++ *	budget), see sc8547_direct_regulate_target_ua()
++ * @apdo_max_ua: the object's maximum current
++ * @single: only the main pump carries the session
++ *
++ * Return: the target, rounded down to the source's 50 mA, bounded by the
++ * object and, with one pump, by the single-pump current.
++ */
++static inline int sc8547_direct_pps_target_ua(int regulate_ua, int apdo_max_ua, bool single)
++{
++	int ua = min(regulate_ua, apdo_max_ua);
++
++	if (single)
++		ua = min(ua, SC8547_DIRECT_SINGLE_UA);
++	return ua / SC8547_DIRECT_PPS_CURRENT_STEP_UA * SC8547_DIRECT_PPS_CURRENT_STEP_UA;
++}
++
+ #endif
+diff --git a/drivers/power/supply/sc8547_direct_policy_test.c b/drivers/power/supply/sc8547_direct_policy_test.c
+index d962ebcd05d6..868495eada4b 100644
+--- a/drivers/power/supply/sc8547_direct_policy_test.c
++++ b/drivers/power/supply/sc8547_direct_policy_test.c
+@@ -1107,6 +1107,25 @@ static void sc8547_direct_test_pps_hold(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_pump_idle(0, false));
+ }
+ 
++static void sc8547_direct_test_pps_current(struct kunit *test)
++{
++	/* The ladder by distance, both ways, on the 50 mA granularity. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_current_step_ua(1000000, 3000000), 500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_current_step_ua(2500000, 3000000), 500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_current_step_ua(2550000, 3000000), 300000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_current_step_ua(2750000, 3000000), 100000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_current_step_ua(2950000, 3000000), 50000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_current_step_ua(3000000, 3000000), 0);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_current_step_ua(3000000, 1500000), -500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_current_step_ua(1550000, 1500000), -50000);
++	/* The target: the shared arithmetic bounded by the object and the single pump, on 50 mA. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(6200000, 5000000, true), 3000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(6200000, 5000000, false), 5000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(2000000, 5000000, true), 2000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(3000000, 1500000, true), 1500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(1975000, 5000000, true), 1950000);
++}
++
+ static struct kunit_case sc8547_direct_test_cases[] = {
+ 	KUNIT_CASE(sc8547_direct_test_constants),
+ 	KUNIT_CASE(sc8547_direct_test_scale),
+@@ -1133,6 +1152,7 @@ static struct kunit_case sc8547_direct_test_cases[] = {
+ 	KUNIT_CASE(sc8547_direct_test_pps_attempts),
+ 	KUNIT_CASE(sc8547_direct_test_pps_sweep),
+ 	KUNIT_CASE(sc8547_direct_test_pps_hold),
++	KUNIT_CASE(sc8547_direct_test_pps_current),
+ 	{}
+ };
+ 
+diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
+index f2aa9071bdd1..01d6477b4f4b 100644
+--- a/drivers/power/supply/sc8547_pps.c
++++ b/drivers/power/supply/sc8547_pps.c
+@@ -67,8 +67,9 @@
+ #define SVOOC_PPS_HOLD_MAX_MS	600000
+ #define SVOOC_PPS_DELTA_UV	150000
+ #define SVOOC_PPS_DELTA_ALT_UV	450000
+-/* Retries of a lift that ran out of time, on one attach. */
+-#define SVOOC_PPS_RETRIES	1
++/* Retries after a protocol stop, on one attach; a lift that ran out of time gets one. */
++#define SVOOC_PPS_RETRIES	3
++#define SVOOC_PPS_LIFT_RETRIES	1
+ /* The only start current this build switches a pump at: the RDO of the entry. */
+ #define SVOOC_PPS_SWITCH_UA	SVOOC_PPS_ENTRY_UA
+ /* The bench stall of the main pump's samples, at most. */
+@@ -115,6 +116,11 @@
+  * @idle_polls: polls in a row that found the switching pump under 300 mA.
+  * @hold_steps: requests the voltage law changed.
+  * @over_ticks: ticks in a row that found the input more than 300 mA over the RDO.
++ * @target_ua: the session's current target, the shared arithmetic bounded by
++ *	the object and the single pump.
++ * @arrived: the RDO reached the target once; increases are 100 mA per 3 s now.
++ * @ramp_after: when the next increase may be asked for.
++ * @cur_steps: changes of the request current.
+  * @landed_uv: the lift target when the lift landed; the sweep's floor.
+  * @bat_at: when @sv->bat was last read by the slow worker.
+  * @usb_at: when the supply was last read.
+@@ -188,6 +194,10 @@ struct svooc_pps {
+ 	unsigned int idle_polls;
+ 	unsigned int hold_steps;
+ 	unsigned int over_ticks;
++	int target_ua;
++	bool arrived;
++	unsigned long ramp_after;
++	unsigned int cur_steps;
+ 	int landed_uv;
+ 	unsigned long bat_at;
+ 	unsigned long usb_at;
+@@ -272,6 +282,14 @@ static int svooc_pps_request(struct sc8547_svooc *sv, int uv)
+ 	return power_supply_set_property(sv->usb, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
+ }
+ 
++/* The current side of the pair, on the source's 50 mA, within the object. */
++static int svooc_pps_request_ua(struct sc8547_svooc *sv, int ua)
++{
++	union power_supply_propval val = { .intval = ua };
++
++	return power_supply_set_property(sv->usb, POWER_SUPPLY_PROP_CURRENT_NOW, &val);
++}
++
+ /*
+  * The source stays refused, and its attempts counted, until it has been
+  * gone for two seconds: a source that resets on every attempt would
+@@ -395,6 +413,9 @@ static int svooc_pps_setup(struct sc8547_svooc *sv)
+ 	p->idle_polls = 0;
+ 	p->hold_steps = 0;
+ 	p->over_ticks = 0;
++	p->target_ua = 0;
++	p->arrived = false;
++	p->cur_steps = 0;
+ 	p->landed_uv = 0;
+ 	p->usb_online = SVOOC_PPS_FIXED_ONLINE;
+ 	p->usb_at = jiffies;
+@@ -577,10 +598,10 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+ 		 * second of it, as the shared rule does, and the law's -40 mV band
+ 		 * answers first at the poll.
+ 		 */
+-		if (sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->req_ua, &step)) {
++		if (sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->sent_ua, &step)) {
+ 			if (++p->over_ticks >= SVOOC_PPS_OVER_TICKS) {
+ 				dev_warn(sv->dev, "PD PPS pump input %d uA over the %d mA RDO by more than 300 mA for %u ticks\n",
+-					 m->ibus_ua, p->req_ua / 1000, p->over_ticks);
++					 m->ibus_ua, p->sent_ua / 1000, p->over_ticks);
+ 				return -ERANGE;
+ 			}
+ 		} else {
+@@ -636,8 +657,30 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+ 		}
+ 		if (sv->state != SVOOC_RUNNING)
+ 			return 0;
++		/*
++		 * The current law: the target is the shared arithmetic, bounded by
++		 * the object and the single pump; the RDO steps toward it by
++		 * distance, one quantity per write, increases 100 mA per 3 s once
++		 * it has arrived. While the RDO moves the voltage law waits.
++		 */
++		p->target_ua = sc8547_direct_pps_target_ua(svooc_target_ua(sv), p->apdo_max_ua,
++							   true);
++		if (p->req_ua != p->sent_ua)
++			return 0;
++		if (p->sent_ua != p->target_ua && p->target_ua >= SC8547_DIRECT_MIN_UA) {
++			step = sc8547_direct_pps_current_step_ua(p->sent_ua, p->target_ua);
++			if (p->arrived && step > 0) {
++				if (time_before(now, p->ramp_after))
++					return 0;
++				step = min(step, SC8547_DIRECT_PPS_RAMP_UA);
++			}
++			p->req_ua = p->sent_ua + step;
++			p->cur_steps++;
++			mod_delayed_work(system_highpri_wq, &p->work, 0);
++			return 0;
++		}
+ 		/* The voltage law: the request follows the current the pump draws under the RDO. */
+-		if (sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->req_ua, &step))
++		if (sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->sent_ua, &step))
+ 			step = -SC8547_DIRECT_PPS_HOLD_STEP_UV;
+ 		if (step > 0) {
+ 			if (p->stalled)
+@@ -754,7 +797,8 @@ static void svooc_pps_work(struct work_struct *work)
+ 	enum svooc_state state;
+ 	bool suspend = false, read_bat = false, read_usb = false, write = false;
+ 	bool read_regs = false, regs_read = false, enter = false, enable = false;
+-	int online = 0, usb_uv = 0, usb_ua = 0, req_uv = 0, min_uv, max_uv, max_ua;
++	bool write_ua = false;
++	int online = 0, usb_uv = 0, usb_ua = 0, req_uv = 0, req_ua = 0, min_uv, max_uv, max_ua;
+ 	unsigned int delay = SVOOC_PPS_BAT_MS;
+ 	int ret = 0, entry;
+ 
+@@ -782,6 +826,11 @@ static void svooc_pps_work(struct work_struct *work)
+ 			p->nudge = false;
+ 			p->writing = true;
+ 			p->write_at = jiffies;
++		} else if (!p->writing && p->req_ua != p->sent_ua) {
++			write_ua = true;
++			req_ua = p->req_ua;
++			p->writing = true;
++			p->write_at = jiffies;
+ 		}
+ 	}
+ 	mutex_unlock(&sv->lock);
+@@ -810,6 +859,28 @@ static void svooc_pps_work(struct work_struct *work)
+ 			goto stop;
+ 		mutex_unlock(&sv->lock);
+ 	}
++	if (write_ua) {
++		ret = svooc_pps_request_ua(sv, req_ua);
++		mutex_lock(&sv->lock);
++		p->writing = false;
++		p->result = ret;
++		if (!ret) {
++			p->sent_ua = req_ua;
++			sv->applied_ua = req_ua;
++			p->alive_at = jiffies;
++			if (req_ua == p->target_ua && !p->arrived)
++				p->arrived = true;
++			if (req_ua == p->target_ua)
++				p->ramp_after = jiffies + msecs_to_jiffies(SC8547_DIRECT_PPS_RAMP_MS);
++			dev_info(sv->dev, "PD PPS request %d mA toward %d mA at %d mV\n",
++				 req_ua / 1000, p->target_ua / 1000, p->sent_uv / 1000);
++		}
++		if (!svooc_pps_session(sv))
++			goto unlock;
++		if (ret)
++			goto stop;
++		mutex_unlock(&sv->lock);
++	}
+ 
+ 	if (suspend)
+ 		ret = svooc_set_input(sv, true);
+@@ -852,6 +923,8 @@ static void svooc_pps_work(struct work_struct *work)
+ 		p->stalled = false;
+ 		p->idle_polls = 0;
+ 		p->over_ticks = 0;
++		p->arrived = false;
++		p->cur_steps = 0;
+ 		dev_info(sv->dev, "PD PPS main pump enabled at %d mV with the RDO at %d mA\n",
+ 			 p->sent_uv / 1000, p->req_ua / 1000);
+ 	}
+@@ -1183,14 +1256,27 @@ static int svooc_pps_release(struct sc8547_svooc *sv)
+ 	return 0;
+ }
+ 
+-/* Once, after 10 s, when the lift ran out of time; never after a refusal. */
++/*
++ * After 10 s: a lift that ran out of time once, a protocol stop (a timeout,
++ * a moved or lost contract) up to three times while the source stays and is
++ * not refused; never after a thermal or window stop, a pump fault or a
++ * refusal, and never for a start that failed before a session ran.
++ */
+ static bool svooc_pps_retry(struct sc8547_svooc *sv)
+ {
+ 	struct svooc_pps *p = sv->pps;
+-
+-	return sv->error == -ETIMEDOUT && sv->stopped_in == SVOOC_PPS_LIFT &&
+-	       sv->retries < SVOOC_PPS_RETRIES && !p->refused &&
+-	       !sc8547_direct_pps_attempts_refused(p->attempts);
++	unsigned int allowed;
++
++	if (sv->stopped_in < SVOOC_PPS_LIFT || p->refused ||
++	    sc8547_direct_pps_attempts_refused(p->attempts))
++		return false;
++	if (sv->error == -ETIMEDOUT && sv->stopped_in == SVOOC_PPS_LIFT)
++		allowed = SVOOC_PPS_LIFT_RETRIES;
++	else if (sv->error == -ETIMEDOUT || sv->error == -EPROTO || sv->error == -ENOLINK)
++		allowed = SVOOC_PPS_RETRIES;
++	else
++		return false;
++	return sv->retries < allowed;
+ }
+ 
+ /* The buck may be seen idle anywhere from 4.5 V to the 9.5 V cap. */
+@@ -1475,4 +1561,7 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
+ 	seq_printf(s, "pps switch %d uA hold-steps %u up-steps %u stalled %d idle-polls %u over-ticks %u stall %s\n",
+ 		   p->switch_ua, p->hold_steps, p->up_steps, p->stalled, p->idle_polls, p->over_ticks,
+ 		   sv->stall_until && time_before(now, sv->stall_until) ? "on" : "off");
++	seq_printf(s, "pps law target %d uA sent %d uA arrived %d cur-steps %u ramp %s\n",
++		   p->target_ua, p->sent_ua, p->arrived, p->cur_steps,
++		   p->arrived && time_before(now, p->ramp_after) ? "waiting" : "open");
+ }
+diff --git a/drivers/power/supply/sc8547_svooc.h b/drivers/power/supply/sc8547_svooc.h
+index a952cdd43a07..e172d21b5a58 100644
+--- a/drivers/power/supply/sc8547_svooc.h
++++ b/drivers/power/supply/sc8547_svooc.h
+@@ -199,6 +199,7 @@ struct sc8547_svooc {
+ int svooc_get(struct power_supply *psy, enum power_supply_property prop, int *value);
+ int svooc_set_input(struct sc8547_svooc *sv, bool suspend);
+ int svooc_read_battery(struct sc8547_svooc *sv, struct sc8547_direct_battery *bat);
++int svooc_target_ua(struct sc8547_svooc *sv);
+ bool svooc_quiet_sample(struct sc8547_svooc *sv, int usb_ua, int usb_uv);
+ void svooc_stop_locked(struct sc8547_svooc *sv, int error);
+ 
+diff --git a/drivers/power/supply/sc8547_svooc_core.c b/drivers/power/supply/sc8547_svooc_core.c
+index 075ed874619f..102ff22a0f58 100644
+--- a/drivers/power/supply/sc8547_svooc_core.c
++++ b/drivers/power/supply/sc8547_svooc_core.c
+@@ -926,6 +926,14 @@ static int svooc_second(struct sc8547_svooc *sv, int *change)
+  * adapter is asked through its protocol, one change at a time. Returns 1
+  * when the buck should finish, or the protocol's error.
+  */
++/* The session's current target from the shared arithmetic; under the lock. */
++int svooc_target_ua(struct sc8547_svooc *sv)
++{
++	return sc8547_direct_regulate_target_ua(sv->limit_ua, &sv->taper_ua, svooc_vbat(sv),
++						svooc_thermal_ua(sv), sv->sample[0].vbus_uv,
++						svooc_ibus(sv), sv->applied_ua);
++}
++
+ static int svooc_regulate(struct sc8547_svooc *sv)
+ {
+ 	int ua;
+@@ -933,9 +941,7 @@ static int svooc_regulate(struct sc8547_svooc *sv)
+ 	if (sv->state != SVOOC_RUNNING || (sv->second && !sv->dual &&
+ 					    sv->applied_ua > SC8547_DIRECT_PUMP_MAX_UA))
+ 		return 0;
+-	ua = sc8547_direct_regulate_target_ua(sv->limit_ua, &sv->taper_ua, svooc_vbat(sv),
+-					      svooc_thermal_ua(sv), sv->sample[0].vbus_uv,
+-					      svooc_ibus(sv), sv->applied_ua);
++	ua = svooc_target_ua(sv);
+ 	if (ua < SC8547_DIRECT_MIN_UA)
+ 		return 1;
+ 	if (sv->ops->busy(sv))
+-- 
+2.53.0
+
