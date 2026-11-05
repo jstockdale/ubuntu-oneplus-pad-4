@@ -50,15 +50,15 @@ the deliberate watchdog trip.
 Signed-off-by: John Stockdale <jstockdale@gmail.com>
 Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
 ---
- drivers/power/supply/sc8547_direct_policy.h   |  90 ++++++++
- .../power/supply/sc8547_direct_policy_test.c  |  33 +++
- drivers/power/supply/sc8547_pps.c             | 202 +++++++++++++++++-
+ drivers/power/supply/sc8547_direct_policy.h   |  91 ++++++++
+ .../power/supply/sc8547_direct_policy_test.c  |  40 ++++
+ drivers/power/supply/sc8547_pps.c             | 205 +++++++++++++++++-
  drivers/power/supply/sc8547_svooc.h           |   2 +
  drivers/power/supply/sc8547_svooc_core.c      |   3 +
- 5 files changed, 321 insertions(+), 9 deletions(-)
+ 5 files changed, 331 insertions(+), 10 deletions(-)
 
 diff --git a/drivers/power/supply/sc8547_direct_policy.h b/drivers/power/supply/sc8547_direct_policy.h
-index ca4ddd772587..4b48dcd86123 100644
+index ca4ddd772587..8a8891b0fc96 100644
 --- a/drivers/power/supply/sc8547_direct_policy.h
 +++ b/drivers/power/supply/sc8547_direct_policy.h
 @@ -118,6 +118,25 @@ enum sc8547_direct_cold {
@@ -87,7 +87,7 @@ index ca4ddd772587..4b48dcd86123 100644
  
  enum sc8547_direct_therm {
  	SC8547_DIRECT_USB_CONNECTOR,
-@@ -445,4 +464,75 @@ static inline int sc8547_direct_pps_sweep_uv(int sent_uv, int target_uv)
+@@ -445,4 +464,76 @@ static inline int sc8547_direct_pps_sweep_uv(int sent_uv, int target_uv)
  	return max(sent_uv - SC8547_DIRECT_PPS_SWEEP_UV, target_uv);
  }
  
@@ -147,7 +147,8 @@ index ca4ddd772587..4b48dcd86123 100644
 + */
 +static inline bool sc8547_direct_pps_stalled(unsigned int up_steps, int rise_ua)
 +{
-+	return up_steps >= SC8547_DIRECT_PPS_STALL_STEPS && rise_ua < SC8547_DIRECT_PPS_STALL_RISE_UA;
++	return up_steps >= SC8547_DIRECT_PPS_STALL_STEPS &&
++	       rise_ua < SC8547_DIRECT_PPS_STALL_RISE_UA;
 +}
 +
 +/**
@@ -164,10 +165,10 @@ index ca4ddd772587..4b48dcd86123 100644
 +
  #endif
 diff --git a/drivers/power/supply/sc8547_direct_policy_test.c b/drivers/power/supply/sc8547_direct_policy_test.c
-index 9abe29b9c138..6ff95c2db57f 100644
+index 9abe29b9c138..d962ebcd05d6 100644
 --- a/drivers/power/supply/sc8547_direct_policy_test.c
 +++ b/drivers/power/supply/sc8547_direct_policy_test.c
-@@ -1068,6 +1068,38 @@ static void sc8547_direct_test_class(struct kunit *test)
+@@ -1068,6 +1068,45 @@ static void sc8547_direct_test_class(struct kunit *test)
  			SC8547_DIRECT_MAX_UA);
  }
  
@@ -175,7 +176,10 @@ index 9abe29b9c138..6ff95c2db57f 100644
 +{
 +	int step = 99;
 +
-+	/* The voltage law at a 1 A RDO: +40 mV under 0.9 A, nothing to 1.1 A, -40 mV to 1.3 A, over beyond. */
++	/*
++	 * The voltage law at a 1 A RDO: +40 mV under 0.9 A, nothing to 1.1 A,
++	 * -40 mV to 1.3 A, over beyond.
++	 */
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(899999, 1000000, &step), 0);
 +	KUNIT_EXPECT_EQ(test, step, 40000);
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(900000, 1000000, &step), 0);
@@ -187,12 +191,16 @@ index 9abe29b9c138..6ff95c2db57f 100644
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(1300000, 1000000, &step), 0);
 +	KUNIT_EXPECT_EQ(test, step, -40000);
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(1300001, 1000000, &step), -ERANGE);
-+	/* The request within the floor, twice the battery voltage plus 100 mV, and the cap, which binds last. */
++	/* The request within the floor (2·VBAT + 100 mV) and the cap, which binds last. */
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_request_floor_uv(3950000), 8000000);
-+	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_request_uv(8000000, 40000, 8000000, 9500000), 8040000);
-+	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_request_uv(8000000, -40000, 8000000, 9500000), 8000000);
-+	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_request_uv(9480000, 40000, 8000000, 9500000), 9500000);
-+	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_request_uv(9480000, 40000, 9600000, 9500000), 9500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_request_uv(8000000, 40000, 8000000, 9500000),
++			8040000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_request_uv(8000000, -40000, 8000000, 9500000),
++			8000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_request_uv(9480000, 40000, 8000000, 9500000),
++			9500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_request_uv(9480000, 40000, 9600000, 9500000),
++			9500000);
 +	/* Current limit: four up-steps with under 50 mA of rise. */
 +	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_stalled(3, 10000));
 +	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_stalled(4, 49999));
@@ -206,7 +214,7 @@ index 9abe29b9c138..6ff95c2db57f 100644
  static struct kunit_case sc8547_direct_test_cases[] = {
  	KUNIT_CASE(sc8547_direct_test_constants),
  	KUNIT_CASE(sc8547_direct_test_scale),
-@@ -1093,6 +1125,7 @@ static struct kunit_case sc8547_direct_test_cases[] = {
+@@ -1093,6 +1132,7 @@ static struct kunit_case sc8547_direct_test_cases[] = {
  	KUNIT_CASE(sc8547_direct_test_pps_release),
  	KUNIT_CASE(sc8547_direct_test_pps_attempts),
  	KUNIT_CASE(sc8547_direct_test_pps_sweep),
@@ -215,7 +223,7 @@ index 9abe29b9c138..6ff95c2db57f 100644
  };
  
 diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
-index 441ca443880b..4bb5a7573f80 100644
+index 441ca443880b..494fa54a18af 100644
 --- a/drivers/power/supply/sc8547_pps.c
 +++ b/drivers/power/supply/sc8547_pps.c
 @@ -69,6 +69,10 @@
@@ -280,19 +288,29 @@ index 441ca443880b..4bb5a7573f80 100644
  	p->landed_uv = 0;
  	p->usb_online = SVOOC_PPS_FIXED_ONLINE;
  	p->usb_at = jiffies;
-@@ -479,8 +504,9 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -449,7 +474,7 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+ {
+ 	struct svooc_pps *p = sv->pps;
+ 	const struct sc8547_sample *m = &sv->sample[0];
+-	int ceiling, target, step, req, ret;
++	int ceiling, target, step, req, floor, ret;
+ 	bool settled, arrived, switching, lost;
+ 
+ 	if (sv->state == SVOOC_SUSPEND) {
+@@ -479,8 +504,10 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  	ceiling = sc8547_direct_pps_ceiling_uv(p->sent_uv, p->req_uv, p->writing, p->prev_uv,
  					       settled);
  	switching = m->switching || (sv->second && sv->sample[1].switching);
 -	ret = sc8547_direct_pregrant_ok(switching, m->vbus_uv,
 -					sc8547_direct_pps_pregrant_max_uv(ceiling));
-+	ret = sv->state <= SVOOC_PPS_HOLD ?
-+	      sc8547_direct_pregrant_ok(switching, m->vbus_uv,
-+						sc8547_direct_pps_pregrant_max_uv(ceiling)) : 0;
++	ret = 0;
++	if (sv->state <= SVOOC_PPS_HOLD)
++		ret = sc8547_direct_pregrant_ok(switching, m->vbus_uv,
++						sc8547_direct_pps_pregrant_max_uv(ceiling));
  	if (ret) {
  		if (switching)
  			dev_warn(sv->dev, "PD PPS %s pump switching before its enable\n",
-@@ -501,7 +527,7 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -501,7 +528,7 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  	    m->vbus_uv < 2 * sv->bat.uv - SC8547_DIRECT_PPS_LOST_MARGIN_UV)
  		return -ENOTCONN;
  	/* Below twice the battery voltage is where the lift starts from. */
@@ -301,7 +319,7 @@ index 441ca443880b..4bb5a7573f80 100644
  	       m->vbus_uv < SC8547_DIRECT_PPS_LOST_UV;
  	if (lost)
  		return -ENOLINK;
-@@ -509,8 +535,39 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -509,8 +536,39 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  	    sc8547_direct_pps_lift_failed(p->overshoots, jiffies_to_msecs(now - p->lift_since)))
  		return -ETIMEDOUT;
  	if (sv->state == SVOOC_PPS_HOLD &&
@@ -332,7 +350,7 @@ index 441ca443880b..4bb5a7573f80 100644
 +		return 0;
 +	}
 +	if (sv->state >= SVOOC_STARTING) {
-+		/* The shared over-current rule asks the adapter again; here the voltage law answers. */
++		/* The shared over-current rule asks the adapter again; the voltage law answers. */
 +		sv->change = false;
 +		if (sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->req_ua, &step)) {
 +			dev_warn(sv->dev, "PD PPS pump input %d uA more than 300 mA over the %d mA RDO\n",
@@ -343,7 +361,7 @@ index 441ca443880b..4bb5a7573f80 100644
  
  	if (time_before(now, p->poll_at + msecs_to_jiffies(SVOOC_PPS_POLL_MS)))
  		return 0;
-@@ -548,6 +605,48 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -548,6 +606,47 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  		return 0;
  	}
  
@@ -379,9 +397,8 @@ index 441ca443880b..4bb5a7573f80 100644
 +		}
 +		if (!step)
 +			return 0;
-+		req = sc8547_direct_pps_hold_request_uv(p->sent_uv, step,
-+							sc8547_direct_pps_request_floor_uv(sv->bat.uv),
-+							p->cap_uv);
++		floor = sc8547_direct_pps_request_floor_uv(sv->bat.uv);
++		req = sc8547_direct_pps_hold_request_uv(p->sent_uv, step, floor, p->cap_uv);
 +		if (req != p->sent_uv) {
 +			p->hold_steps++;
 +			svooc_pps_ask(sv, req);
@@ -428,7 +445,7 @@ index 441ca443880b..4bb5a7573f80 100644
  		ret = sc8547_read_status(sv->main, &regs);
  		regs_read = !ret || ret == -EIO;
  	}
-+	/* The main pump on, in the lift window, the RDO at the start current; the second stays off. */
++	/* The main pump on, in the lift window, at the start current; the second stays off. */
 +	if (!ret && enable) {
 +		ret = sc8547_enable(sv->main);
 +		if (ret)
@@ -457,7 +474,7 @@ index 441ca443880b..4bb5a7573f80 100644
  	if (suspend) {
  		p->suspended = true;
  		sv->ack_deadline = jiffies + msecs_to_jiffies(SVOOC_BUCK_MS);
-@@ -1201,6 +1322,64 @@ static int svooc_pps_sweep_set(void *data, u64 val)
+@@ -1201,6 +1322,65 @@ static int svooc_pps_sweep_set(void *data, u64 val)
  DEFINE_DEBUGFS_ATTRIBUTE(svooc_pps_sweep_fops, svooc_pps_sweep_get, svooc_pps_sweep_set,
  			 "%llu\n");
  
@@ -513,7 +530,8 @@ index 441ca443880b..4bb5a7573f80 100644
 +	sv->stall_until = val ? jiffies + msecs_to_jiffies(val) : 0;
 +	mutex_unlock(&sv->lock);
 +	if (val)
-+		dev_warn(sv->dev, "PD PPS bench stall: the main pump is not sampled for %llu ms\n", val);
++		dev_warn(sv->dev, "PD PPS bench stall: the main pump is not sampled for %llu ms\n",
++			 val);
 +	return 0;
 +}
 +DEFINE_DEBUGFS_ATTRIBUTE(svooc_pps_stall_fops, svooc_pps_stall_get, svooc_pps_stall_set,
@@ -522,7 +540,7 @@ index 441ca443880b..4bb5a7573f80 100644
  int svooc_pps_init(struct sc8547_svooc *sv)
  {
  	struct svooc_pps *p;
-@@ -1228,6 +1407,8 @@ void svooc_pps_debugfs(struct sc8547_svooc *sv)
+@@ -1228,6 +1408,8 @@ void svooc_pps_debugfs(struct sc8547_svooc *sv)
  				   &svooc_pps_delta_fops);
  	debugfs_create_file_unsafe("hold_ms", 0644, sv->debugfs, sv, &svooc_pps_hold_fops);
  	debugfs_create_file_unsafe("sweep_uv", 0644, sv->debugfs, sv, &svooc_pps_sweep_fops);
@@ -531,7 +549,7 @@ index 441ca443880b..4bb5a7573f80 100644
  }
  
  /*
-@@ -1270,4 +1451,7 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
+@@ -1270,4 +1452,7 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
  	seq_printf(s, "pps lift %s status %02x protection %02x ocp %02x exit round %u held %d pump stuck %d\n",
  		   p->lifted ? "done" : "not done", p->regs.status, p->regs.protection,
  		   p->regs.ibus_ocp, p->exit_round, p->held, sv->pump_stuck);
