@@ -4554,3 +4554,17 @@ status field read as "touchpad-disabled" from a heartbeat byte showed 75
 after those queries. The flight blacklist was lifted the same evening so
 the driver autoloads from the next boot; a detach/re-attach cycle and a
 reboot census with the autoload remain the rung's last checks.
+
+## 2026-11-04 — The keyboard's second evening: GNOME never knew the backlight existed, the legends send stock-OS codes, the touchpad key is a toggle inside the dock, and the padlock had nothing to bind to
+
+Four things the owner noticed within an hour of using the dock, each with a small cause.
+
+**The keyboard light stayed on when the screen blanked.** UPower enumerates keyboard backlights once at its own start, and gsd-power asks UPower once at the session's start; a LED that only exists while the dock is attached was unknown to both (gsd-power's Keyboard.Brightness property was simply absent). Kernel patch 0097 registers the LED at probe and keeps it across attach and detach — a write with no dock records the level, the attach path applies it, and the driver starts at 100 because a dock lights itself fully and cannot be asked where it is. Verified on the hand-built module after restarting UPower and gsd-power (the latter refuses a manual restart; a SIGKILL and its Restart=on-failure do it): at the 20:48:21 blank GNOME drove the LED to 0 for the first time, later cycles dimmed it to 30 with the screen and restored it on touch, and the Quick Settings slider appeared. A set through UPower's own SetBrightness is not reflected in gsd-power's property; the GNOME path is the one that matters.
+
+**The legends.** The owner's photos against the census: the Esc key sends AC Back, the microphone key F13, the padlock F24, Fn arrives as Help (usage 0x75) and is held through its layer — Fn+Esc, Fn+F1..F12 and Fn+Del arrive as the plain keys, so the dock applies the Fn layer itself. A hwdb keyed on the driver's ids (BUS_HOST 22d9:3869; scancode = HID usage, 0x100 + the media-table index for consumer usages) maps them; the keymap lands on the event node, which carries no name attribute, so the package's re-trigger walks the dock's device subtree.
+
+**The touchpad key took four presses.** With it mapped to a plain toggle GNOME flipped out of step with the dock. Six presses with the remap off, the dock's status and its raw frames logged: every press flips the dock's own touchpad (it stops its reports, sends a 0x3b/0x0c notification and carries the state in each heartbeat), and the key report names the new state — F16 when it just disabled the pad, F17 when it just enabled it, a synthetic 1 ms F18 when a finger lands on the disabled pad. Mapped to XF86TouchpadOff/On, GNOME's indicator and its send-events setting follow the dock.
+
+**The padlock did nothing.** Its presses reached libinput as KEY_SCREENLOCK; this GNOME's screensaver binding is Super+L alone (the schema default here), so the dconf defaults add XF86ScreenSaver.
+
+Device package 0.2.35 carries the hwdb, the dconf binding and a logind lid policy (`HandleLidSwitch=lock`, since suspend is masked until C6) for the lid switch that 0094–0096 add (Fedora's 0030 rediffed by hand, 0115 and 0116 as they are); the DTB compiles with the switch on TLMM 98 and kernel #49 flies it. The cursor-after-detach report did not reproduce (the pen's HID-over-GATT mouse, a permanent pointer device, sent nothing; mutter re-evaluates visibility only when the removed device was the last used).

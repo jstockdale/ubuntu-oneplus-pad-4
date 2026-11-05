@@ -1,5 +1,5 @@
 Package: ubuntu-iceland-device
-Version: 0.2.34
+Version: 0.2.35
 Section: admin
 Priority: optional
 Architecture: arm64
@@ -12,6 +12,29 @@ Description: Device support for the OnePlus Pad 4 (iceland)
  Board-specific integration for the OPD2514 running an Ubuntu userspace on
  the Perpetua mainline kernel:
  .
+  * Smart Keyboard legends (0.2.35): the dock's firmware sends stock-OS
+    codes for several legends (Esc arrives as AC Back, the microphone key
+    as F13, the padlock as F24, Fn as Help); 70-iceland-keyboard.hwdb
+    remaps them by the driver's ids (Escape, mic mute, lock screen, an
+    inert Fn — the dock applies its own Fn layer: Fn+Esc and Fn+F1..F12
+    arrive plain). The touchpad key is a toggle inside the dock, which
+    stops its own touchpad reports and sends F16 when it just disabled
+    the pad, F17 when it just enabled it and a synthetic F18 when a finger
+    lands on the disabled pad; those map to the stateful XF86TouchpadOff /
+    XF86TouchpadOn so GNOME's indicator and its send-events setting
+    follow the dock (a plain toggle took four presses to come round).
+    The keymap lands on the event node, so postinst rebuilds the hwdb and
+    re-triggers the dock's device subtree. The padlock key's
+    XF86ScreenSaver is not in this GNOME's screensaver binding (Super+L
+    only), so the dconf defaults add it (10-iceland-keyboard). The keyboard backlight needs
+    no userspace: kernel patch 0097 keeps the LED registered across
+    attach and detach, because UPower and gsd-power only look for keyboard
+    backlights at their own start (a hot-attached LED was invisible to
+    GNOME, which therefore never dimmed the keyboard with the screen);
+  * lid policy (0.2.35): the folio cover's hall sensor is a SW_LID switch
+    from kernel patch 0094; logind's default for a closed lid is suspend,
+    masked here until C6, so 20-iceland-lid.conf locks the session
+    instead (on battery, on the brick and docked alike);
   * pen barrel button (0.2.34): the pen's Bluetooth link reports the release
     of a short press as 03, of a long hold as 04, and drops releases now and
     then (three quick presses arrived as 02 02 02 03); iceland-pen now takes

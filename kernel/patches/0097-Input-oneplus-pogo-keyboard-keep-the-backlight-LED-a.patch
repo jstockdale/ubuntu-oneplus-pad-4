@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Wed, 4 Nov 2026 20:41:55 -0800
+Subject: [PATCH] Input: oneplus-pogo-keyboard: keep the backlight LED across
+ attach and detach
+
+UPower lists the keyboard backlights it exports once, at its start, and
+gnome-settings-daemon's power plugin asks UPower about them once, at the
+session's start.  A LED that exists only while a dock is attached is
+therefore unknown to both unless the dock was there at boot and has been
+since, and the desktop neither dims nor switches off the keyboard light
+when the screen blanks (OnePlus Pad 4, 2026-11-04: screen off, dock lit,
+until UPower and the power plugin were restarted by hand).
+
+Register the LED once at probe and leave it there.  A write while no dock
+is attached only records the level; the attach path applies the level
+every time, starting from full, because a dock lights itself fully on
+attach and cannot be asked where it is, so the LED and the dock agree
+from the first moment.  Remove unregisters the LED before the supply goes
+off, so no brightness write can reach a closing port.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ .../input/keyboard/oneplus-pogo-keyboard.c    | 53 +++++++++++--------
+ 1 file changed, 31 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/input/keyboard/oneplus-pogo-keyboard.c b/drivers/input/keyboard/oneplus-pogo-keyboard.c
+index 1fe56c886472..0f64d7aea9c2 100644
+--- a/drivers/input/keyboard/oneplus-pogo-keyboard.c
++++ b/drivers/input/keyboard/oneplus-pogo-keyboard.c
+@@ -444,8 +444,6 @@ struct pogo {
+ 	unsigned long led_jiffies;
+ 
+ 	struct led_classdev backlight;
+-	bool backlight_registered;
+-	bool backlight_set;
+ 	u8 backlight_level;
+ 
+ 	char version[POGO_VERSION_MAX + 1];
+@@ -895,7 +893,7 @@ static void pogo_led_work(struct work_struct *work)
+ 
+ 	pogo_send_leds(pogo, caps, mute);
+ 
+-	if (atomic_xchg(&pogo->resend_backlight, 0) && pogo->backlight_set)
++	if (atomic_xchg(&pogo->resend_backlight, 0))
+ 		pogo_send_backlight(pogo);
+ }
+ 
+@@ -904,7 +902,10 @@ static int pogo_backlight_set(struct led_classdev *cdev, enum led_brightness val
+ 	struct pogo *pogo = container_of(cdev, struct pogo, backlight);
+ 
+ 	pogo->backlight_level = value;
+-	pogo->backlight_set = true;
++
++	/* No dock: the level is kept for the next one, as the attach path applies it. */
++	if (READ_ONCE(pogo->state) != POGO_CONNECTED)
++		return 0;
+ 
+ 	return pogo_send_backlight(pogo);
+ }
+@@ -1344,10 +1345,6 @@ static int pogo_power_on(struct pogo *pogo)
+ /* Supply off; the next state is left to the caller. */
+ static void pogo_power_off(struct pogo *pogo)
+ {
+-	if (pogo->backlight_registered) {
+-		led_classdev_unregister(&pogo->backlight);
+-		pogo->backlight_registered = false;
+-	}
+ 	if (pogo->kbd) {
+ 		pogo_unregister_inputs(pogo);
+ 		dev_info(pogo->dev, "keyboard detached\n");
+@@ -1384,18 +1381,12 @@ static void pogo_connect(struct pogo *pogo)
+ 	if (ret)
+ 		dev_dbg(pogo->dev, "wake notification failed: %d\n", ret);
+ 
+-	memset(&pogo->backlight, 0, sizeof(pogo->backlight));
+-	pogo->backlight.name = "oneplus_pogo::kbd_backlight";
+-	pogo->backlight.max_brightness = POGO_BRIGHTNESS_MAX;
+-	pogo->backlight.brightness = pogo->backlight_level;
+-	pogo->backlight.brightness_set_blocking = pogo_backlight_set;
+-	pogo->backlight.flags = LED_RETAIN_AT_SHUTDOWN;
+-	if (!led_classdev_register(pogo->dev, &pogo->backlight))
+-		pogo->backlight_registered = true;
+-
+-	/* what the user had set before the dock was taken off */
+-	if (pogo->backlight_set)
+-		pogo_send_backlight(pogo);
++	/*
++	 * A dock lights itself fully on attach and cannot be asked for its level:
++	 * apply ours (full at probe, else what the user last set), so the LED and
++	 * the dock agree from the first moment.
++	 */
++	pogo_send_backlight(pogo);
+ 	schedule_work(&pogo->led_work);
+ }
+ 
+@@ -1574,8 +1565,7 @@ static int pogo_status_show(struct seq_file *s, void *unused)
+ 	} else {
+ 		seq_puts(s, "keyboard: none\n");
+ 	}
+-	seq_printf(s, "backlight: %u%s\n", pogo->backlight_level,
+-		   pogo->backlight_set ? "" : " (never set)");
++	seq_printf(s, "backlight: %u\n", pogo->backlight_level);
+ 	mutex_unlock(&pogo->state_lock);
+ 
+ 	seq_printf(s, "timing: tx_setup_us %u tx_start_us %u tx_hold_us %u echo_check %d\n",
+@@ -1964,6 +1954,22 @@ static int pogo_probe(struct serdev_device *serdev)
+ 			return ret;
+ 	}
+ 
++	/*
++	 * The LED lives for as long as the driver, not the dock: UPower lists the
++	 * keyboard backlights once at its start and the desktop's power daemon asks
++	 * it once at the session's start, so a LED that appears with the dock is
++	 * never dimmed with the screen.
++	 */
++	pogo->backlight_level = POGO_BRIGHTNESS_MAX;
++	pogo->backlight.name = "oneplus_pogo::kbd_backlight";
++	pogo->backlight.max_brightness = POGO_BRIGHTNESS_MAX;
++	pogo->backlight.brightness = pogo->backlight_level;
++	pogo->backlight.brightness_set_blocking = pogo_backlight_set;
++	pogo->backlight.flags = LED_RETAIN_AT_SHUTDOWN;
++	ret = devm_led_classdev_register(dev, &pogo->backlight);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot register the keyboard backlight\n");
++
+ 	pogo->debugfs = debugfs_create_dir("oneplus-pogo", NULL);
+ 	debugfs_create_file("status", 0400, pogo->debugfs, pogo, &pogo_status_fops);
+ 	debugfs_create_file("trace", 0400, pogo->debugfs, pogo, &pogo_trace_fops);
+@@ -1987,6 +1993,9 @@ static void pogo_remove(struct serdev_device *serdev)
+ {
+ 	struct pogo *pogo = serdev_device_get_drvdata(serdev);
+ 
++	/* before the port closes: no brightness write may reach it */
++	devm_led_classdev_unregister(&serdev->dev, &pogo->backlight);
++
+ 	mutex_lock(&pogo->state_lock);
+ 	pogo->suspended = true;		/* no more polling */
+ 	pogo_irq_disable(pogo);
+-- 
+2.53.0
+

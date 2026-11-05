@@ -185,7 +185,7 @@ glass in all four orientations.
 - S3 DT flight: qcom,non-secure-domain on the ADSP fastrpc node (RAM boot).
 - S4 ssccli per sensor · S5 iio-sensor-proxy + udev rule with the mount
   matrix (verify against our panel orientation on glass) · S6 GNOME
-  auto-rotation + 20-min soak · S7 ship · H1 hall/lid (Fedora 0030),
+  auto-rotation + 20-min soak · S7 ship · H1 hall/lid (0094 = Fedora 0030 rediffed by hand + 0095/0096 = their 0115/0116, written 2026-11-04, DTB verified, flies in #49; device 0.2.35 sets logind HandleLidSwitch=lock),
   independent.
 - Owner's decision 2026-11-04: the full sensor path (S1–S7 + H1) is committed,
   and the SpeakerBoost engine (section SB) builds on it — S2/S3 prove the
@@ -420,7 +420,14 @@ K — pogo keyboard — **first contact 2026-11-04 19:43–20:08 on the flashed 
    and backlight work for the owner. Firmware notes for mzak: general sub-commands 0c/0e/1c/03/08/09/1b/21 get no
    answer, 11/17/19 are acked. The flight blacklist is lifted (autoload from the next boot); the detach/re-attach cycle PASS 20:07 (detached,
    supply off, reconnected with the wake in 2.5 s; 98 key, 80 media and 582 touchpad reports by 20:10, none bad);
-   owed: a reboot census with the autoload, sleep/wake with the dock, 0.2.34. Original rung text:
+   The same evening (20:30–21:04): the backlight LED now lives for the driver's lifetime (0097; UPower and gsd-power
+   list keyboard backlights only at their own start, so GNOME had never dimmed it — verified: dim to 30 with the screen,
+   off at the blank, back on touch, the Quick Settings slider present), the legends are mapped by a hwdb in device 0.2.35
+   (Esc arrives as AC Back, mic key F13, padlock F24, Fn as Help with the Fn layer applied in the dock; the touchpad key is
+   a toggle inside the dock reporting its new state as F16/F17 plus a synthetic F18 on a touch of the disabled pad →
+   XF86TouchpadOff/On), and the padlock locks (XF86ScreenSaver added to this GNOME's Super+L-only binding).
+   Owed: a reboot census with the autoload (kernel #49 bakes 0091–0097 in), sleep/wake with the dock, bindings for the
+   AI key and the square-with-wave key. Original rung text:
    (the OnePlus Pad 4 Smart Keyboard, arrived 2026-11-04;
    host side done the same day: patches 0087–0090 = the Fedora port's
    0094–0097 with the board nodes re-diffed onto our dts, and

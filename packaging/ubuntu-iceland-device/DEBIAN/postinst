@@ -65,8 +65,15 @@ case "$1" in
 			# boot (0.2.30 was verified after a trigger by hand). Re-run the
 			# three devices where udevd is running — never in the build
 			# chroot, whose /sys may be the host's.
+			# 0.2.35: the Smart Keyboard's legend map is a hwdb file; the
+			# compiled db must be rebuilt and the dock's keyboard re-read.
+			systemd-hwdb update >/dev/null 2>&1 || true
 			if [ -S /run/udev/control ]; then
 				udevadm control --reload >/dev/null 2>&1 || true
+				# (the keymap is applied on the event node, which carries no
+				# name attribute: trigger the dock's whole subtree)
+				udevadm trigger --action=change \
+					--parent-match=/sys/bus/serial/devices/serial0-0 >/dev/null 2>&1 || true
 				udevadm trigger --action=change --subsystem-match=input \
 					--attr-match='name=NVTCapacitive*' >/dev/null 2>&1 || true
 				udevadm trigger --action=add --subsystem-match=power_supply \

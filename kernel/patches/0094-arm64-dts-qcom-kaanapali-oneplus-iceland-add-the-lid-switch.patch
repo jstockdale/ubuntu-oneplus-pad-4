@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzak <mzak.amin@gmail.com>
+Date: Wed, 4 Nov 2026 20:29:22 -0800
+Subject: [PATCH] arm64: dts: qcom: kaanapali-oneplus-iceland: add the lid
+ switch
+
+The Pad 4 has a BU52053NVX hall sensor on TLMM 98 for the keyboard/folio cover (stock requests an edge IRQ named
+"lid" on it; the line reads high with the cover open, no pull). Describe it as a gpio-keys SW_LID switch that can
+wake the system when the cover opens.
+
+[rebased for the Ubuntu iceland port onto Perpetua b7d639cfb282's board file with the local series through 0093
+applied: the two hunks of the Fedora patch no longer match this file (its gpio-keys node and pin states differ),
+so the include, the switch-lid child, the pinctrl reference and the lid-default pin state were placed by hand at
+the same points; the added lines are mzak's, unchanged. Verified on this tablet 2026-11-04: GPIO 98 read with
+gpioget goes active when the cover closes.]
+
+Signed-off-by: mzak <mzak.amin@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+---
+ .../dts/qcom/kaanapali-oneplus-iceland.dts    | 20 ++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+index 2cf3c5fba072..e62cd64c9c8f 100644
+--- a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
++++ b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+@@ -6,6 +6,7 @@
+ /dts-v1/;
+ 
+ #include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/gpio-keys.h>
+ #include <dt-bindings/input/linux-event-codes.h>
+ #include <dt-bindings/leds/common.h>
+ #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+@@ -119,7 +120,7 @@ bi_tcxo_ao_div2: bi-tcxo-ao-div2-clk {
+ 	gpio-keys {
+ 		compatible = "gpio-keys";
+ 
+-		pinctrl-0 = <&key_vol_down_default>;
++		pinctrl-0 = <&key_vol_down_default>, <&lid_default>;
+ 		pinctrl-names = "default";
+ 
+ 		key-volume-down {
+@@ -130,6 +131,16 @@ key-volume-down {
+ 			linux,can-disable;
+ 			wakeup-source;
+ 		};
++
++		/* BU52053NVX hall sensor: low while the cover's magnet is near */
++		switch-lid {
++			label = "Lid";
++			gpios = <&tlmm 98 GPIO_ACTIVE_LOW>;
++			linux,input-type = <EV_SW>;
++			linux,code = <SW_LID>;
++			wakeup-source;
++			wakeup-event-action = <EV_ACT_DEASSERTED>;
++		};
+ 	};
+ 
+ 	pmic-glink {
+@@ -1616,6 +1627,13 @@ &tlmm {
+ 	gpio-reserved-ranges = <36 4>;
+ 
+ 	/* the pogo data line as a GPIO: low = a dock is attached and unpowered or asleep (stock uart_wake_gpio) */
++	lid_default: lid-default-state {
++		pins = "gpio98";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	pogo_detect_default: pogo-detect-default-state {
+ 		pins = "gpio151";
+ 		function = "gpio";
+-- 
+2.53.0
+

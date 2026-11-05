@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# OnePlus Pad 4 Smart Keyboard (the pogo dock, kernel driver
+# oneplus-pogo-keyboard, BUS_HOST with the driver's OPPO ids).
+#
+# The dock's firmware (KA031_A_1.3.1) sends codes meant for the stock OS
+# for some of its legends; the scancode is the driver's keymap index: the
+# HID keyboard usage for the main block, 0x100 + the driver's media-table
+# index for consumer usages. Census of 2026-11-04 (flight sheet 47):
+#
+#   legend                     dock sends              here
+#   Esc (top-left)             AC Back  (0x0224, idx 5) Escape
+#   F3  microphone             F13      (usage 0x68)   mic mute
+#   F4  touchpad (slashed pad) see below               touchpad off / on
+#   F6  padlock                F24      (usage 0x73)   lock screen
+#   Fn                         Help     (usage 0x75)   Fn (inert; the dock
+#                                                      applies the Fn layer
+#                                                      itself: Fn+Esc = Esc,
+#                                                      Fn+F1..F12 = F1..F12)
+#
+# The touchpad key is a toggle inside the dock: the firmware stops or
+# resumes its own touchpad reports and tells the host which way it went
+# (a 0x3b/0x0c notification, the state also rides in every heartbeat).
+# The key code it sends names the new state rather than the key: F16
+# (usage 0x6b) when the pad was just disabled, F17 (0x6c) when it was just
+# enabled, and a synthetic 1 ms F18 (0x6d) when a finger lands on the
+# disabled pad (stock re-shows its "touchpad off" notice). Mapped to the
+# stateful XF86TouchpadOff / XF86TouchpadOn so GNOME's indicator and its
+# send-events setting follow the dock instead of toggling out of step
+# (a plain toggle mapping took four presses to come round: flight sheet
+# 47, 2026-11-04 21:00).
+#
+# F1/F2 (brightness), F5 (Print, the screenshot legend), F7–F12 (media and
+# volume), Backspace and Delete arrive right. The AI key is KEY_PROPS and
+# gets no default binding.
+evdev:input:b0019v22D9p3869*
+ KEYBOARD_KEY_105=esc
+ KEYBOARD_KEY_68=micmute
+ KEYBOARD_KEY_6b=touchpad_off
+ KEYBOARD_KEY_6c=touchpad_on
+ KEYBOARD_KEY_6d=touchpad_off
+ KEYBOARD_KEY_73=screenlock
+ KEYBOARD_KEY_75=fn
