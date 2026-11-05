@@ -4667,3 +4667,24 @@ binds, the register header and our own research report, by four parallel readers
   register map as the vendor's own driver has it, and the 0x06–0x0F block read with the flags on record. Both strict
   checkpatch clean, both Kconfig builds clean, KUnit 33/33 unchanged; the 99-patch series applies on the pin; flight modules
   `pps-flight-c3r3-b820882d` loaded. The restart's flight (attempt 9, the owner using the tablet) and F7a.2 are next.
+
+## 2026-11-05, afternoon — F7a passes: the stops were the OCP; the vendor's 5.7 A; the source's fold; the reboot run
+
+- **Attempt 9 (rev 3 + 0100, the status block on record):** the owner opened Firefox; the latched flag register read 0x08,
+  IBUS_OCP, and the interrupt's block read showed the chip clearing its own enable bit. Every stop since the night before
+  had been the SC8547D's hardware input over-current protection at the device tree's 3.6 A — the instantaneous current of a
+  pack sag crossing it between 52 ms frames — and the "1.030 window" was that current seen through the path resistance.
+  The vendor's driver sets this pump's limit at 5.7 A (main) and 5.4 A (second). **0101** puts those in the device tree;
+  the #49 boot image still carries 3.6 A, so the flight modules carry a flight-only module override until #50.
+- **Attempt 10 (OCP 5.7 A):** the pump rode YouTube's start through at 3.26 A with no flag; the Anker's current limit at the
+  3.0 A RDO folded its output 660 mV and the "contract lost" rule read a single low sample as the source gone (-ENOLINK).
+  **Rev 5** makes that rule wait 300 ms; a fold that outlasts the pump's own low-side comparator becomes a rev 3 restart.
+- **Attempt 11 (rev 5) — F7a.1 passes:** 30.0 min in running, 2.12–3.29 A (mean 2.42 A, ≈ 21 W into the pump), battery
+  +3.2 A mean, 66 → 79 %, cell ≤ 32 °C, the owner starting and stopping YouTube and launching Firefox, zero stops, zero
+  restarts, a clean finish. **F7a.2 passes:** `systemctl reboot` with the session running at 2.45 A; the driver's shutdown
+  path stopped the pumps, asked for 5 V and released the input within 0.25 s; the tablet was back in 25 s on the firmware's
+  9 V fixed contract, the buck charging, the shipped modules loaded.
+- The PON PBS block after this clean reboot is byte-for-byte the dump after the 06:03 reset: it does not record the
+  previous shutdown's reason; ramoops in #50 is the Q32 witness.
+- Open single-variable revisions before C4: the RDO margin 1.0 A (rev 6), the single-pump setpoint back to 3.0 A and the
+  window guard re-based now that the OCP is the understood limit (rev 7).
