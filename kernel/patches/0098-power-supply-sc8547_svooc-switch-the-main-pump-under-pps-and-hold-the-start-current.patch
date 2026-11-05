@@ -50,12 +50,12 @@ the deliberate watchdog trip.
 Signed-off-by: John Stockdale <jstockdale@gmail.com>
 Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
 ---
- drivers/power/supply/sc8547_direct_policy.h   |  91 ++++++++
+ drivers/power/supply/sc8547_direct_policy.h   |  91 +++++++
  .../power/supply/sc8547_direct_policy_test.c  |  40 ++++
- drivers/power/supply/sc8547_pps.c             | 205 +++++++++++++++++-
+ drivers/power/supply/sc8547_pps.c             | 222 +++++++++++++++++-
  drivers/power/supply/sc8547_svooc.h           |   2 +
- drivers/power/supply/sc8547_svooc_core.c      |   3 +
- 5 files changed, 331 insertions(+), 10 deletions(-)
+ drivers/power/supply/sc8547_svooc_core.c      |  13 +-
+ 5 files changed, 355 insertions(+), 13 deletions(-)
 
 diff --git a/drivers/power/supply/sc8547_direct_policy.h b/drivers/power/supply/sc8547_direct_policy.h
 index ca4ddd772587..8a8891b0fc96 100644
@@ -223,10 +223,10 @@ index 9abe29b9c138..d962ebcd05d6 100644
  };
  
 diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
-index 441ca443880b..494fa54a18af 100644
+index 441ca443880b..c03e31108cf9 100644
 --- a/drivers/power/supply/sc8547_pps.c
 +++ b/drivers/power/supply/sc8547_pps.c
-@@ -69,6 +69,10 @@
+@@ -69,6 +69,12 @@
  #define SVOOC_PPS_DELTA_ALT_UV	450000
  /* Retries of a lift that ran out of time, on one attach. */
  #define SVOOC_PPS_RETRIES	1
@@ -234,10 +234,12 @@ index 441ca443880b..494fa54a18af 100644
 +#define SVOOC_PPS_SWITCH_UA	SVOOC_PPS_ENTRY_UA
 +/* The bench stall of the main pump's samples, at most. */
 +#define SVOOC_PPS_STALL_MAX_MS	10000
++/* Ticks in a row over the RDO by more than the law's band before a stop: a second. */
++#define SVOOC_PPS_OVER_TICKS	20
  
  /**
   * struct svooc_pps - a PD PPS session beside the shared session state
-@@ -100,6 +104,14 @@
+@@ -100,6 +106,15 @@
   * @overshoots: excursions of the lift above the window, counted once each.
   * @above: the last poll of the lift found VBUS above the window.
   * @cap_warned: the lift was told once that the cap binds below its target.
@@ -249,10 +251,11 @@ index 441ca443880b..494fa54a18af 100644
 + * @stalled: the source is current-limited at the RDO; the request is held.
 + * @idle_polls: polls in a row that found the switching pump under 300 mA.
 + * @hold_steps: requests the voltage law changed.
++ * @over_ticks: ticks in a row that found the input more than 300 mA over the RDO.
   * @landed_uv: the lift target when the lift landed; the sweep's floor.
   * @bat_at: when @sv->bat was last read by the slow worker.
   * @usb_at: when the supply was last read.
-@@ -165,6 +177,13 @@ struct svooc_pps {
+@@ -165,6 +180,14 @@ struct svooc_pps {
  	unsigned int overshoots;
  	bool above;
  	bool cap_warned;
@@ -263,10 +266,11 @@ index 441ca443880b..494fa54a18af 100644
 +	bool stalled;
 +	unsigned int idle_polls;
 +	unsigned int hold_steps;
++	unsigned int over_ticks;
  	int landed_uv;
  	unsigned long bat_at;
  	unsigned long usb_at;
-@@ -205,7 +224,7 @@ static const struct svooc_adapter_ops svooc_pps_ops;
+@@ -205,7 +228,7 @@ static const struct svooc_adapter_ops svooc_pps_ops;
  static bool svooc_pps_session(struct sc8547_svooc *sv)
  {
  	return sv->ops == &svooc_pps_ops && sv->state >= SVOOC_SUSPEND &&
@@ -275,7 +279,7 @@ index 441ca443880b..494fa54a18af 100644
  }
  
  static int svooc_pps_read_usb(struct sc8547_svooc *sv, int *online, int *uv, int *ua)
-@@ -365,6 +384,12 @@ static int svooc_pps_setup(struct sc8547_svooc *sv)
+@@ -365,6 +388,13 @@ static int svooc_pps_setup(struct sc8547_svooc *sv)
  	p->overshoots = 0;
  	p->above = false;
  	p->cap_warned = false;
@@ -285,10 +289,11 @@ index 441ca443880b..494fa54a18af 100644
 +	p->stalled = false;
 +	p->idle_polls = 0;
 +	p->hold_steps = 0;
++	p->over_ticks = 0;
  	p->landed_uv = 0;
  	p->usb_online = SVOOC_PPS_FIXED_ONLINE;
  	p->usb_at = jiffies;
-@@ -449,7 +474,7 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -449,7 +479,7 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  {
  	struct svooc_pps *p = sv->pps;
  	const struct sc8547_sample *m = &sv->sample[0];
@@ -297,7 +302,7 @@ index 441ca443880b..494fa54a18af 100644
  	bool settled, arrived, switching, lost;
  
  	if (sv->state == SVOOC_SUSPEND) {
-@@ -479,8 +504,10 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -479,8 +509,10 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  	ceiling = sc8547_direct_pps_ceiling_uv(p->sent_uv, p->req_uv, p->writing, p->prev_uv,
  					       settled);
  	switching = m->switching || (sv->second && sv->sample[1].switching);
@@ -310,7 +315,7 @@ index 441ca443880b..494fa54a18af 100644
  	if (ret) {
  		if (switching)
  			dev_warn(sv->dev, "PD PPS %s pump switching before its enable\n",
-@@ -501,7 +528,7 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -501,7 +533,7 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  	    m->vbus_uv < 2 * sv->bat.uv - SC8547_DIRECT_PPS_LOST_MARGIN_UV)
  		return -ENOTCONN;
  	/* Below twice the battery voltage is where the lift starts from. */
@@ -319,7 +324,7 @@ index 441ca443880b..494fa54a18af 100644
  	       m->vbus_uv < SC8547_DIRECT_PPS_LOST_UV;
  	if (lost)
  		return -ENOLINK;
-@@ -509,8 +536,39 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -509,8 +541,49 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  	    sc8547_direct_pps_lift_failed(p->overshoots, jiffies_to_msecs(now - p->lift_since)))
  		return -ETIMEDOUT;
  	if (sv->state == SVOOC_PPS_HOLD &&
@@ -352,16 +357,26 @@ index 441ca443880b..494fa54a18af 100644
 +	if (sv->state >= SVOOC_STARTING) {
 +		/* The shared over-current rule asks the adapter again; the voltage law answers. */
 +		sv->change = false;
++		/*
++		 * A current-limited source overshoots for a sample now and then
++		 * (F6 run 1: one 1.32 A sample in 35 s at 1.0 A); the stop wants a
++		 * second of it, as the shared rule does, and the law's -40 mV band
++		 * answers first at the poll.
++		 */
 +		if (sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->req_ua, &step)) {
-+			dev_warn(sv->dev, "PD PPS pump input %d uA more than 300 mA over the %d mA RDO\n",
-+				 m->ibus_ua, p->req_ua / 1000);
-+			return -ERANGE;
++			if (++p->over_ticks >= SVOOC_PPS_OVER_TICKS) {
++				dev_warn(sv->dev, "PD PPS pump input %d uA over the %d mA RDO by more than 300 mA for %u ticks\n",
++					 m->ibus_ua, p->req_ua / 1000, p->over_ticks);
++				return -ERANGE;
++			}
++		} else {
++			p->over_ticks = 0;
 +		}
 +	}
  
  	if (time_before(now, p->poll_at + msecs_to_jiffies(SVOOC_PPS_POLL_MS)))
  		return 0;
-@@ -548,6 +606,47 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -548,6 +621,48 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  		return 0;
  	}
  
@@ -378,7 +393,8 @@ index 441ca443880b..494fa54a18af 100644
 +		if (sv->state != SVOOC_RUNNING)
 +			return 0;
 +		/* The voltage law: the request follows the current the pump draws under the RDO. */
-+		sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->req_ua, &step);
++		if (sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->req_ua, &step))
++			step = -SC8547_DIRECT_PPS_HOLD_STEP_UV;
 +		if (step > 0) {
 +			if (p->stalled)
 +				return 0;
@@ -409,7 +425,7 @@ index 441ca443880b..494fa54a18af 100644
  	if (sv->state == SVOOC_PPS_LIFT) {
  		target = sc8547_direct_pps_lift_target_uv(sv->bat.uv, p->delta_uv);
  		step = sc8547_direct_pps_lift_step(m->vbus_uv, target);
-@@ -604,10 +703,11 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -604,10 +719,11 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  	return 0;
  }
  
@@ -423,7 +439,7 @@ index 441ca443880b..494fa54a18af 100644
  }
  
  static int svooc_pps_change(struct sc8547_svooc *sv, int ua)
-@@ -634,7 +734,7 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -634,7 +750,7 @@ static void svooc_pps_work(struct work_struct *work)
  	struct sc8547_status regs;
  	enum svooc_state state;
  	bool suspend = false, read_bat = false, read_usb = false, write = false;
@@ -432,7 +448,7 @@ index 441ca443880b..494fa54a18af 100644
  	int online = 0, usb_uv = 0, usb_ua = 0, req_uv = 0, min_uv, max_uv, max_ua;
  	unsigned int delay = SVOOC_PPS_BAT_MS;
  	int ret = 0, entry;
-@@ -653,6 +753,8 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -653,6 +769,8 @@ static void svooc_pps_work(struct work_struct *work)
  		read_usb = time_after_eq(jiffies, p->usb_at + msecs_to_jiffies(SVOOC_PPS_USB_MS));
  		read_regs = p->read_regs;
  		p->read_regs = false;
@@ -441,7 +457,7 @@ index 441ca443880b..494fa54a18af 100644
  		if (!p->writing && (p->req_uv != p->sent_uv || p->nudge ||
  				    time_after_eq(jiffies, p->alive_at +
  						  msecs_to_jiffies(SVOOC_PPS_KEEPALIVE_MS)))) {
-@@ -701,6 +803,12 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -701,6 +819,12 @@ static void svooc_pps_work(struct work_struct *work)
  		ret = sc8547_read_status(sv->main, &regs);
  		regs_read = !ret || ret == -EIO;
  	}
@@ -454,7 +470,7 @@ index 441ca443880b..494fa54a18af 100644
  
  	mutex_lock(&sv->lock);
  	if (!svooc_pps_session(sv))
-@@ -714,6 +822,19 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -714,6 +838,20 @@ static void svooc_pps_work(struct work_struct *work)
  	}
  	if (ret)
  		goto stop;
@@ -468,13 +484,14 @@ index 441ca443880b..494fa54a18af 100644
 +		p->up_steps = 0;
 +		p->stalled = false;
 +		p->idle_polls = 0;
++		p->over_ticks = 0;
 +		dev_info(sv->dev, "PD PPS main pump enabled at %d mV with the RDO at %d mA\n",
 +			 p->sent_uv / 1000, p->req_ua / 1000);
 +	}
  	if (suspend) {
  		p->suspended = true;
  		sv->ack_deadline = jiffies + msecs_to_jiffies(SVOOC_BUCK_MS);
-@@ -1201,6 +1322,65 @@ static int svooc_pps_sweep_set(void *data, u64 val)
+@@ -1201,6 +1339,65 @@ static int svooc_pps_sweep_set(void *data, u64 val)
  DEFINE_DEBUGFS_ATTRIBUTE(svooc_pps_sweep_fops, svooc_pps_sweep_get, svooc_pps_sweep_set,
  			 "%llu\n");
  
@@ -540,7 +557,7 @@ index 441ca443880b..494fa54a18af 100644
  int svooc_pps_init(struct sc8547_svooc *sv)
  {
  	struct svooc_pps *p;
-@@ -1228,6 +1408,8 @@ void svooc_pps_debugfs(struct sc8547_svooc *sv)
+@@ -1228,6 +1425,8 @@ void svooc_pps_debugfs(struct sc8547_svooc *sv)
  				   &svooc_pps_delta_fops);
  	debugfs_create_file_unsafe("hold_ms", 0644, sv->debugfs, sv, &svooc_pps_hold_fops);
  	debugfs_create_file_unsafe("sweep_uv", 0644, sv->debugfs, sv, &svooc_pps_sweep_fops);
@@ -549,12 +566,12 @@ index 441ca443880b..494fa54a18af 100644
  }
  
  /*
-@@ -1270,4 +1452,7 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
+@@ -1270,4 +1469,7 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
  	seq_printf(s, "pps lift %s status %02x protection %02x ocp %02x exit round %u held %d pump stuck %d\n",
  		   p->lifted ? "done" : "not done", p->regs.status, p->regs.protection,
  		   p->regs.ibus_ocp, p->exit_round, p->held, sv->pump_stuck);
-+	seq_printf(s, "pps switch %d uA hold-steps %u up-steps %u stalled %d idle-polls %u stall %s\n",
-+		   p->switch_ua, p->hold_steps, p->up_steps, p->stalled, p->idle_polls,
++	seq_printf(s, "pps switch %d uA hold-steps %u up-steps %u stalled %d idle-polls %u over-ticks %u stall %s\n",
++		   p->switch_ua, p->hold_steps, p->up_steps, p->stalled, p->idle_polls, p->over_ticks,
 +		   sv->stall_until && time_before(now, sv->stall_until) ? "on" : "off");
  }
 diff --git a/drivers/power/supply/sc8547_svooc.h b/drivers/power/supply/sc8547_svooc.h
@@ -571,10 +588,27 @@ index 600ddc2932da..a952cdd43a07 100644
  	bool asleep;
  };
 diff --git a/drivers/power/supply/sc8547_svooc_core.c b/drivers/power/supply/sc8547_svooc_core.c
-index f5a56073589f..d83bb5ea3f01 100644
+index f5a56073589f..075ed874619f 100644
 --- a/drivers/power/supply/sc8547_svooc_core.c
 +++ b/drivers/power/supply/sc8547_svooc_core.c
-@@ -1034,6 +1034,9 @@ static void svooc_tick(struct sc8547_svooc *sv)
+@@ -996,9 +996,13 @@ static int svooc_check(struct sc8547_svooc *sv)
+ 			sv->state = SVOOC_RUNNING;
+ 			sv->retries = 0;
+ 			sv->ramp_after = now + msecs_to_jiffies(SVOOC_RAMP_MS);
+-			dev_info(sv->dev, "%s adapter %02x (%d W) at %d mA\n",
+-				 sv->ops->name, sv->proto.model, sv->class_w,
+-				 sv->applied_ua / 1000);
++			if (sv->class_w)
++				dev_info(sv->dev, "%s adapter %02x (%d W) at %d mA\n",
++					 sv->ops->name, sv->proto.model, sv->class_w,
++					 sv->applied_ua / 1000);
++			else
++				dev_info(sv->dev, "%s at %d mA\n", sv->ops->name,
++					 sv->applied_ua / 1000);
+ 		} else if (time_after(now, sv->enabled_at +
+ 				      msecs_to_jiffies(SVOOC_START_MS))) {
+ 			return -ETIMEDOUT;
+@@ -1034,6 +1038,9 @@ static void svooc_tick(struct sc8547_svooc *sv)
  	/* While the adapter talks, the PHY interrupt samples the main pump. */
  	read_main = slow ||
  		    time_after(jiffies, sv->sampled_at + msecs_to_jiffies(SVOOC_SAMPLE_MS));
