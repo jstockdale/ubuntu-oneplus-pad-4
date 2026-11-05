@@ -44,10 +44,10 @@ Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
 ---
  drivers/power/supply/sc8547_direct_policy.h   |  53 +++++++++
  .../power/supply/sc8547_direct_policy_test.c  |  20 ++++
- drivers/power/supply/sc8547_pps.c             | 111 ++++++++++++++++--
+ drivers/power/supply/sc8547_pps.c             | 112 ++++++++++++++++--
  drivers/power/supply/sc8547_svooc.h           |   1 +
  drivers/power/supply/sc8547_svooc_core.c      |  12 +-
- 5 files changed, 183 insertions(+), 14 deletions(-)
+ 5 files changed, 184 insertions(+), 14 deletions(-)
 
 diff --git a/drivers/power/supply/sc8547_direct_policy.h b/drivers/power/supply/sc8547_direct_policy.h
 index 8a8891b0fc96..ed6223054c7b 100644
@@ -157,7 +157,7 @@ index d962ebcd05d6..868495eada4b 100644
  };
  
 diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
-index f2aa9071bdd1..01d6477b4f4b 100644
+index f2aa9071bdd1..b9547f510a96 100644
 --- a/drivers/power/supply/sc8547_pps.c
 +++ b/drivers/power/supply/sc8547_pps.c
 @@ -67,8 +67,9 @@
@@ -287,7 +287,7 @@ index f2aa9071bdd1..01d6477b4f4b 100644
  		}
  	}
  	mutex_unlock(&sv->lock);
-@@ -810,6 +859,28 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -810,6 +859,29 @@ static void svooc_pps_work(struct work_struct *work)
  			goto stop;
  		mutex_unlock(&sv->lock);
  	}
@@ -300,10 +300,11 @@ index f2aa9071bdd1..01d6477b4f4b 100644
 +			p->sent_ua = req_ua;
 +			sv->applied_ua = req_ua;
 +			p->alive_at = jiffies;
-+			if (req_ua == p->target_ua && !p->arrived)
++			if (req_ua == p->target_ua) {
 +				p->arrived = true;
-+			if (req_ua == p->target_ua)
-+				p->ramp_after = jiffies + msecs_to_jiffies(SC8547_DIRECT_PPS_RAMP_MS);
++				p->ramp_after = jiffies +
++					msecs_to_jiffies(SC8547_DIRECT_PPS_RAMP_MS);
++			}
 +			dev_info(sv->dev, "PD PPS request %d mA toward %d mA at %d mV\n",
 +				 req_ua / 1000, p->target_ua / 1000, p->sent_uv / 1000);
 +		}
@@ -316,7 +317,7 @@ index f2aa9071bdd1..01d6477b4f4b 100644
  
  	if (suspend)
  		ret = svooc_set_input(sv, true);
-@@ -852,6 +923,8 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -852,6 +924,8 @@ static void svooc_pps_work(struct work_struct *work)
  		p->stalled = false;
  		p->idle_polls = 0;
  		p->over_ticks = 0;
@@ -325,7 +326,7 @@ index f2aa9071bdd1..01d6477b4f4b 100644
  		dev_info(sv->dev, "PD PPS main pump enabled at %d mV with the RDO at %d mA\n",
  			 p->sent_uv / 1000, p->req_ua / 1000);
  	}
-@@ -1183,14 +1256,27 @@ static int svooc_pps_release(struct sc8547_svooc *sv)
+@@ -1183,14 +1257,27 @@ static int svooc_pps_release(struct sc8547_svooc *sv)
  	return 0;
  }
  
@@ -358,7 +359,7 @@ index f2aa9071bdd1..01d6477b4f4b 100644
  }
  
  /* The buck may be seen idle anywhere from 4.5 V to the 9.5 V cap. */
-@@ -1475,4 +1561,7 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
+@@ -1475,4 +1562,7 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
  	seq_printf(s, "pps switch %d uA hold-steps %u up-steps %u stalled %d idle-polls %u over-ticks %u stall %s\n",
  		   p->switch_ua, p->hold_steps, p->up_steps, p->stalled, p->idle_polls, p->over_ticks,
  		   sv->stall_until && time_before(now, sv->stall_until) ? "on" : "off");
