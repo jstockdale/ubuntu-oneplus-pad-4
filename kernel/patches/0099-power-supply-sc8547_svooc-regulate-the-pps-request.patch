@@ -135,13 +135,13 @@ Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
 ---
  drivers/power/supply/sc8547_charger.c         |  43 ++-
  drivers/power/supply/sc8547_direct_policy.c   |  22 +-
- drivers/power/supply/sc8547_direct_policy.h   | 213 ++++++++++++--
- .../power/supply/sc8547_direct_policy_test.c  | 269 +++++++++++++-----
+ drivers/power/supply/sc8547_direct_policy.h   | 215 ++++++++++++--
+ .../power/supply/sc8547_direct_policy_test.c  | 270 +++++++++++++-----
  drivers/power/supply/sc8547_pps.c             | 247 ++++++++++++++--
  drivers/power/supply/sc8547_svooc.h           |   9 +
  drivers/power/supply/sc8547_svooc_core.c      |  57 +++-
  include/linux/power/sc8547.h                  |   5 +
- 8 files changed, 735 insertions(+), 130 deletions(-)
+ 8 files changed, 738 insertions(+), 130 deletions(-)
 
 diff --git a/drivers/power/supply/sc8547_charger.c b/drivers/power/supply/sc8547_charger.c
 index 221cde6f9e86..4284c91dbe32 100644
@@ -301,7 +301,7 @@ index d6688cb00c2b..222b66ac667f 100644
  	if (second_on && abs(second->vbus_uv - main->vbus_uv) > 250000) {
  		if (++*disagree > 1)
 diff --git a/drivers/power/supply/sc8547_direct_policy.h b/drivers/power/supply/sc8547_direct_policy.h
-index 8a8891b0fc96..5934b8ba9e0d 100644
+index 8a8891b0fc96..7b233e5ee0bc 100644
 --- a/drivers/power/supply/sc8547_direct_policy.h
 +++ b/drivers/power/supply/sc8547_direct_policy.h
 @@ -24,6 +24,13 @@
@@ -318,7 +318,7 @@ index 8a8891b0fc96..5934b8ba9e0d 100644
  /* Hard stops: the cell and the pump die, in tenths of a degree Celsius. */
  #define SC8547_DIRECT_CELL_MAX_DC	440
  #define SC8547_DIRECT_DIE_MAX_DC	700
-@@ -121,22 +128,61 @@ enum sc8547_direct_cold {
+@@ -121,22 +128,62 @@ enum sc8547_direct_cold {
  /*
   * The hold with a pump switching (C2): the source is asked for 1 A through the
   * RDO and the request voltage follows the measured input current, the voltage
@@ -336,12 +336,12 @@ index 8a8891b0fc96..5934b8ba9e0d 100644
 + * over it, 20 mV steps within 500 mA of it (a 40 mV step moves the input
 + * current by about 0.5 A at 3 A on this board: F7a attempt 2, 2026-11-05,
 + * hunted 2.9 <-> 3.1 A on 40 mV steps); a stop beyond 300 mA over the RDO. The
-+ * RDO itself sits 500 mA over the setpoint (C3 rev 2b, 2e): regulated to the
-+ * RDO by voltage, the source was one load spike away from its current limit,
-+ * and the pump stopped through its 2:1 window (F7a attempts 1 and 3); at
-+ * 300 mA a UI-sized load step still reached the limit, the source folded and
-+ * the pump fell through the low side of the window (attempt 6, with the
-+ * source's PD Alert as the witness). 160 mV of upward
++ * RDO itself sits 1.0 A over the setpoint (C3 rev 2b, 2e, 6): the RDO is the
++ * source's current limit, and a source in that limit folds its voltage toward
++ * twice the battery for the length of a load step; at 300 and 500 mA of
++ * margin the owner's app launches reached it (F7a attempts 6 and 10, the
++ * source's PD Alert and a 660 mV fold as the witnesses). The pump is guarded
++ * by its own OCP and the session's current rules, not by the RDO. 160 mV of upward
 + * steps that raise the current by less than 50 mA mean the source is
 + * current-limited (or the drop ate the steps): the request is held. The
 + * request never goes below twice the battery voltage plus 100 mV. A switching
@@ -352,7 +352,8 @@ index 8a8891b0fc96..5934b8ba9e0d 100644
  #define SC8547_DIRECT_PPS_HOLD_STEP_UV		40000
 +#define SC8547_DIRECT_PPS_HOLD_FINE_UV		20000
 +#define SC8547_DIRECT_PPS_HOLD_FINE_UA		500000
-+#define SC8547_DIRECT_PPS_RDO_MARGIN_UA		500000
++#define SC8547_DIRECT_PPS_RDO_MARGIN_UA		1000000
++#define SC8547_DIRECT_PPS_RDO_SINGLE_MAX_UA	4000000
 +/*
 + * The pump's own 2:1 window: the SC8547D stops switching once its input
 + * reaches 1.03 times twice its output (F7a, 2026-11-05: four stops at
@@ -390,7 +391,7 @@ index 8a8891b0fc96..5934b8ba9e0d 100644
  
  enum sc8547_direct_therm {
  	SC8547_DIRECT_USB_CONNECTOR,
-@@ -187,7 +233,7 @@ int sc8547_direct_regulate_target_ua(int limit_ua, int *taper_ua, int vbat_uv,
+@@ -187,7 +234,7 @@ int sc8547_direct_regulate_target_ua(int limit_ua, int *taper_ua, int vbat_uv,
  int sc8547_direct_running_ok(const struct sc8547_sample *main,
  			     const struct sc8547_sample *second, int vbat_uv,
  			     int limit_ua, bool second_on, bool dual,
@@ -399,7 +400,7 @@ index 8a8891b0fc96..5934b8ba9e0d 100644
  bool sc8547_direct_second_join(const struct sc8547_sample *main,
  			       const struct sc8547_sample *second);
  bool sc8547_direct_second_shared(const struct sc8547_sample *main,
-@@ -464,22 +510,38 @@ static inline int sc8547_direct_pps_sweep_uv(int sent_uv, int target_uv)
+@@ -464,22 +511,38 @@ static inline int sc8547_direct_pps_sweep_uv(int sent_uv, int target_uv)
  	return max(sent_uv - SC8547_DIRECT_PPS_SWEEP_UV, target_uv);
  }
  
@@ -446,7 +447,7 @@ index 8a8891b0fc96..5934b8ba9e0d 100644
  	else
  		*step_uv = 0;
  	return 0;
-@@ -513,14 +575,19 @@ static inline int sc8547_direct_pps_hold_request_uv(int sent_uv, int step_uv, in
+@@ -513,14 +576,19 @@ static inline int sc8547_direct_pps_hold_request_uv(int sent_uv, int step_uv, in
  
  /**
   * sc8547_direct_pps_stalled() - the source is current-limited at the RDO
@@ -470,7 +471,7 @@ index 8a8891b0fc96..5934b8ba9e0d 100644
  	       rise_ua < SC8547_DIRECT_PPS_STALL_RISE_UA;
  }
  
-@@ -536,4 +603,104 @@ static inline bool sc8547_direct_pps_pump_idle(int ibus_ua, bool switching)
+@@ -536,4 +604,105 @@ static inline bool sc8547_direct_pps_pump_idle(int ibus_ua, bool switching)
  	return switching && ibus_ua < SC8547_DIRECT_PPS_PUMP_IDLE_UA;
  }
  
@@ -556,13 +557,14 @@ index 8a8891b0fc96..5934b8ba9e0d 100644
 + * @apdo_max_ua: the object's maximum current
 + * @single: only the main pump carries the session
 + *
-+ * The source's current limit is the RDO: 500 mA over the setpoint, so that a
-+ * load spike at the pumps' output (a 2:1 pump doubles it at its input) does
-+ * not put the source into current-limit mode and the pump out of its 2:1
-+ * window (F7a attempts 1 and 3, 2026-11-05: the pump stopped on spikes to
-+ * 3.25 A with the RDO at 3.0 A; attempt 6: a UI wake spiked past a 2.8 A RDO
-+ * from 2.47 A). Bounded by the object and the pumps' maximum, on the
-+ * source's 50 mA.
++ * The source's current limit is the RDO: 1.0 A over the setpoint, so that a
++ * load spike at the pumps' output (a 2:1 pump doubles it at its input; an app
++ * launch on this tablet is +0.8 A for a frame, F7a attempt 10) does not put the
++ * source into current-limit mode, where it folds its voltage toward twice the
++ * battery. The pump has its own limits: its OCP (5.7 A as the vendor sets it)
++ * and the session's 3.3 A over 200 ms; the RDO bounds the source alone, at
++ * 4.0 A for one pump and the pair's maximum for two, within the object, on
++ * the source's 50 mA.
 + *
 + * Return: the RDO current.
 + */
@@ -570,13 +572,13 @@ index 8a8891b0fc96..5934b8ba9e0d 100644
 +{
 +	int ua = min(set_ua + SC8547_DIRECT_PPS_RDO_MARGIN_UA, apdo_max_ua);
 +
-+	ua = min(ua, single ? SC8547_DIRECT_PUMP_MAX_UA : 2 * SC8547_DIRECT_PUMP_MAX_UA);
++	ua = min(ua, single ? SC8547_DIRECT_PPS_RDO_SINGLE_MAX_UA : 2 * SC8547_DIRECT_PUMP_MAX_UA);
 +	return ua / SC8547_DIRECT_PPS_CURRENT_STEP_UA * SC8547_DIRECT_PPS_CURRENT_STEP_UA;
 +}
 +
  #endif
 diff --git a/drivers/power/supply/sc8547_direct_policy_test.c b/drivers/power/supply/sc8547_direct_policy_test.c
-index d962ebcd05d6..7a355951bd40 100644
+index d962ebcd05d6..8a65c2722cfa 100644
 --- a/drivers/power/supply/sc8547_direct_policy_test.c
 +++ b/drivers/power/supply/sc8547_direct_policy_test.c
 @@ -469,22 +469,22 @@ static const struct sc8547_sample main_running = {
@@ -891,7 +893,7 @@ index d962ebcd05d6..7a355951bd40 100644
  	KUNIT_EXPECT_EQ(test, disagree, 2U);
  }
  
-@@ -1073,20 +1112,38 @@ static void sc8547_direct_test_pps_hold(struct kunit *test)
+@@ -1073,20 +1112,39 @@ static void sc8547_direct_test_pps_hold(struct kunit *test)
  	int step = 99;
  
  	/*
@@ -927,18 +929,19 @@ index d962ebcd05d6..7a355951bd40 100644
 +			-ERANGE);
 +	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_over_rdo(1300001, 1000000));
 +	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_over_rdo(1300000, 1000000));
-+	/* The RDO: 500 mA over the setpoint, within the object and the pumps, on 50 mA. */
-+	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(2500000, 5000000, true), 3000000);
-+	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(3000000, 5000000, true), 3300000);
-+	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(1500000, 5000000, true), 2000000);
++	/* The RDO: 1.0 A over the setpoint, within the object and 4.0 A for one pump, on 50 mA. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(2500000, 5000000, true), 3500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(3000000, 5000000, true), 4000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(3300000, 5000000, true), 4000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(1500000, 5000000, true), 2500000);
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(3000000, 3100000, true), 3100000);
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(5000000, 5000000, false), 5000000);
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(6200000, 7000000, false), 6600000);
-+	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(2475000, 5000000, true), 2950000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(2475000, 5000000, true), 3450000);
  	/* The request within the floor (2·VBAT + 100 mV) and the cap, which binds last. */
  	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_request_floor_uv(3950000), 8000000);
  	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_request_uv(8000000, 40000, 8000000, 9500000),
-@@ -1097,16 +1154,88 @@ static void sc8547_direct_test_pps_hold(struct kunit *test)
+@@ -1097,16 +1155,88 @@ static void sc8547_direct_test_pps_hold(struct kunit *test)
  			9500000);
  	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_request_uv(9480000, 40000, 9600000, 9500000),
  			9500000);
@@ -1031,7 +1034,7 @@ index d962ebcd05d6..7a355951bd40 100644
  static struct kunit_case sc8547_direct_test_cases[] = {
  	KUNIT_CASE(sc8547_direct_test_constants),
  	KUNIT_CASE(sc8547_direct_test_scale),
-@@ -1133,6 +1262,8 @@ static struct kunit_case sc8547_direct_test_cases[] = {
+@@ -1133,6 +1263,8 @@ static struct kunit_case sc8547_direct_test_cases[] = {
  	KUNIT_CASE(sc8547_direct_test_pps_attempts),
  	KUNIT_CASE(sc8547_direct_test_pps_sweep),
  	KUNIT_CASE(sc8547_direct_test_pps_hold),
