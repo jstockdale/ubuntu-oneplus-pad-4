@@ -1,0 +1,2928 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Wed, 4 Nov 2026 22:29:45 -0800
+Subject: [PATCH 2/2] power: supply: sc8547_svooc: add a PD PPS back-end that
+ lifts VBUS with the pumps off
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The OnePlus Pad 4 charges from a USB PD source with a programmable power
+supply object the way it charges from a SuperVOOC adapter: through the
+same two SC8547D 2:1 pumps, with the firmware making the contract and
+the host asking it for the voltage the pumps need. The Qualcomm battery
+manager's USB supply lets the host do that on this board (online 2
+enters a contract at 5.5 V and 1 A, VOLTAGE_NOW moves it in 20 mV steps
+and refuses anything above 10.0 V, online 1 returns to the fixed 5 V
+object, an input current limit of -1 releases the host's input vote
+only after a successful exit and answers -EBUSY after a failed one), and
+the session driver has an adapter seam with the VOOC exchange as its
+first back-end. On the owner's supply the firmware took a host-programmed
+contract from the 9 V fixed one with the input suspended, moved the bus
+to 6.0 V within 0.5 s of the write, kept the contract for 120 s without
+a word from the host, and gave it back to 5 V and then 9 V on request:
+flights F2 to F4 of the PD PPS plan, revision 2, recorded in the port
+repository's docs/porting-log.md under "2026-11-03 — Flights F2, F3, F4
+PASS: the firmware takes a host-programmed PPS contract, keeps it, and
+gives it back" (commit 8286255).
+
+Add the second back-end, in sc8547_pps.c. It is chosen in IDLE when the
+supply reports a fixed contract (online 1, the 9 V one on this board),
+the firmware classifies the source PD_PPS, pps is in a debugfs protocols
+mask, and the supply reports a usable object: a minimum at or below the
+5.5 V entry, a maximum of at least 9.2 V (twice the 4.48 V end of charge
+plus the lift), at least 1.5 A, the session's minimum current; the usual
+admissibility and entry-current gates apply as well. The session then
+suspends the buck input, sees it idle three times at 4.5 to 9.5 V within
+400 ms of the firmware's acknowledgment, enters the contract, re-reads
+the object as a consistency check, reads the battery afresh, and lifts
+the bus to twice the gauge's battery voltage plus 150 mV (450 mV, the
+factory driver's margin, is the fallback, selected by debugfs) in the
+factory driver's steps of 2 V, 1 V, 500, 200 and 100 mV by distance,
+downwards by the same ladder when above the 100 mV window, never above
+the lower of the object's maximum and 9.5 V, each step taken only once
+the bus has arrived at the request or had a second to; three overshoots
+or ten seconds end it. In this build no pump is ever enabled: once in
+the window the pump's STATUS, PROTECTION, MODE and IBUS_OCP registers go
+on record through the pump driver's sc8547_read_status(), so that the
+clear-on-read STATUS passes through its fault latch, and the bus is
+held, with the pumps off, for a debugfs-settable time of 60 s by default
+and 600 s at most, the unchanged request re-written every 5 s as a
+keep-alive, and a debugfs target the held request is swept toward in
+200 mV steps 5 s apart, bounded below by the lift target the lift landed
+at and above by the same cap, the cap last, aligned to the supply's
+20 mV step. That is what the first three flights with a lifted bus (F5a,
+F5b, F5c) are to read; the enable comes with the next commit.
+
+Every firmware round trip while the input is handed off and a contract
+is held runs in a worker of its own: the handoff, the entry, the battery
+reading every 500 ms, the supply every second, every request write, the
+write first so that its age is what is measured. The 50 ms tick touches
+only the pumps and the thermistors, samples the main pump at every tick
+since no PHY interrupt does, and consumes the worker's latest readings,
+stopping when battery data is more than 2 s old or a request write has
+been outstanding for more than 1.5 s (plan section 4.4, item 7), so a
+firmware that stops answering is seen as stale data and never as a
+stalled pump sample. A run the tick asks for at once is left alone by
+the worker's own re-arm. The object's reading at the gate and the exit's
+writes stay in the session's own worker, where no tick waits on them.
+The VOOC back-end keeps reading the supplies from the tick as before.
+
+The exit is the plan's (section 4.5), with its failure branch. With both
+pumps verified off through the pump driver's own stop, the worker asks
+for the fixed 5 V object, watches VBUS for up to 3 s to land at 5.5 V,
+asks once more and waits 3 s more if it has not, and releases the input
+vote only when the supply reports a fixed contract or none (online 1 or
+0: on this supply voltage_max reports the object whatever the contract,
+so online is the word that can be read) and VBUS is at or below 9.2 V
+(the buck's proven voltage), with both pumps verified off again at that
+moment. Otherwise the vote is held, said once per session at err, and
+5 V is asked for every 5 s until the source goes or resets; a -EBUSY
+from the supply's refusal to release is handled the same way, said at
+info the first time when the source is already gone, since the supply's
+own plug-out path is what clears it; a service down or a supply that
+cannot be read is said once at err and retried every second without
+holding the record. A pump that cannot be verified off is said once at
+crit, whatever else was said, gets the 5 V request first and the vote is
+never released: at 5 V a 2:1 pump whose output is the battery cannot
+run. At shutdown everything runs once, the 5 V request included, and
+nothing waits. The seam gains a release operation for this, since the
+shared restore used to give the input back after 3 s regardless, which
+is safe only for a VOOC adapter, which drops to 5 V on its own; the VOOC
+back-end's release is that code, moved, with its message. The two
+protocol-specific messages of the stop and restore paths become fields
+of the back-end, and a retry operation carries each back-end's retry
+rule: the VOOC one as before, the PD PPS one once after 10 s when the
+lift ran out of time, never after a thermal or window stop, never after
+a refusal, and never for a start that failed before a session ran.
+
+The stop causes with the pumps off are on physical quantities: the pump's
+VAC or VBUS above 10.2 V whatever was asked, VBUS more than 200 mV above
+what has been asked of the source (the acknowledged request, the one on
+its way to the firmware, and for a second the one before a change), the
+bus moving by more than 300 mV between two 500 ms polls under a settled
+request, the bus below twice the gauge's battery voltage less 100 mV
+while held or below 4.5 V at any time, the supply read offline twice
+together with the bus below twice the battery voltage less 100 mV, the
+supply no longer reporting the steered contract (read twice), a failed
+request write, the staleness rule, either pump switching before its
+enable, and the shared checks (health, cell, thermistors, die,
+discharge, Standard written); each of the first two says which rail it
+was. Every attempt on one attach that ends in a lost or moved contract,
+an offline, a firmware refusal, a timeout, or an entry the supply
+refused for want of the host's input vote is counted; the third refuses
+the source, as does a refused entry, an object that differs at the
+entry's re-read, an unusable object, or -EREMOTEIO from a request or
+entry write, until the source has been gone for 2 s, whatever the charge
+mode is then.
+
+Nothing ships on: CHARGER_SC8547_PPS defaults to n and the protocols
+mask defaults to vooc, so a kernel with the option on starts SuperVOOC
+on the brick exactly as today and never PD PPS until "pps" is written to
+the mask. The back-end is a file of its own, linked into the
+sc8547_svooc module only with the option, so that the shared session is
+not read through a thousand lines of #ifdef and the option-off module
+carries no object of it; the module keeps its name, and Kbuild cannot
+build sc8547_svooc.o out of an object of the same name, so the session's
+file is sc8547_svooc_core.c from here on and sc8547_svooc.h is what the
+two files share. Without the option the module is the session alone: no
+PD PPS code, message, debugfs file or symbol is in it; what this commit
+leaves in it are the two state names "pps-lift" and "pps-hold" in the
+state table, the seam's new operations and fields, the session fields
+the shared code reads (the protocols mask, the state a session stopped
+in, the stuck-pump record, a NULL pointer where the back-end's state
+would hang) and the empty functions the shared code calls in the
+back-end's place; the policy library's PD PPS predicates are built in
+either way. The VOOC path's code paths and numbers are unchanged, the
+path that ran the brick's two SuperVOOC stages on the shipped module
+today: the seam's new operations are the moved code, the new fields and
+states are consulted only by the PD PPS back-end, the debugfs status
+prints its PD PPS lines only with pps in the mask or a PD PPS session on
+record for the attach, and the model name a session reports is still
+SuperVOOC. Nothing new is writable in sysfs; the model name reads
+"PD PPS" during a PD PPS session.
+
+The pure pieces join the policy library with KUnit: the object's
+usability gate on both sides of 5.5 V, 9.2 V and 1.5 A; the lift target,
+the cap, the step ladder at every boundary in both directions and the
+window; the lift's request within the APDO's minimum and the cap; the
+overshoot and time limits; the measured 10.2 V stop on either pin; the
+request the pre-grant ceiling is measured from; the 300 mV move and the
+two lost rules; the staleness rule; the release predicate on each of its
+inputs, the 9.2 V bound on the gone source too; which stops count as an
+attempt and that the third refuses; the sweep's bound, with a lift
+target above the cap, its 20 mV alignment and its step. The suite has
+22 cases; with the protocol library's 4 it runs 26 on the host under
+UML, all passing. The three modules build for arm64 with W=1 clean with
+the option on and off. Nothing of this commit has run on the tablet
+yet: F5a, F5b and F5c of the plan are its flights, with the pumps
+prepared and never enabled.
+
+[rebased 2026-11-04 for the Ubuntu iceland port onto the series through 0097: 0077 to 0084 changed
+the session driver and the policy library after this was written (the CPU-idle hold, the power-class
+bound, the hysteresis, the stray-frame and missed-change handling, the second pump's patience, the
+PHY set-up, the two-sense VBUS window). Three-way merges of the staged revision-3 files against the
+series, four conflicts, all additive: both sides' new policy functions and declarations kept, the
+D-series' new session fields (latency, class_w, cold, strays, last_command, reasks, over, over_asked,
+second_fails, second_low, second_held) ported into the shared header this commit introduces, both
+sides' session-start resets kept; the D-series' debugfs status line and the two-sense reading are the
+later 0081/0084 forms. Both Kconfig builds W=1 clean on arm64 after the rebase; KUnit re-run.]
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ drivers/power/supply/Kconfig                  |   13 +
+ drivers/power/supply/Makefile                 |    2 +
+ drivers/power/supply/sc8547_direct_policy.c   |   73 +
+ drivers/power/supply/sc8547_direct_policy.h   |  249 +++-
+ .../power/supply/sc8547_direct_policy_test.c  |  268 ++++
+ drivers/power/supply/sc8547_pps.c             | 1221 +++++++++++++++++
+ drivers/power/supply/sc8547_svooc.h           |  250 ++++
+ .../{sc8547_svooc.c => sc8547_svooc_core.c}   |  300 ++--
+ 8 files changed, 2195 insertions(+), 181 deletions(-)
+ create mode 100644 drivers/power/supply/sc8547_pps.c
+ create mode 100644 drivers/power/supply/sc8547_svooc.h
+ rename drivers/power/supply/{sc8547_svooc.c => sc8547_svooc_core.c} (86%)
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index d7ade6568d5f..d031fc11d619 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -272,6 +272,19 @@ config CHARGER_SC8547_SVOOC
+ 	  The Qualcomm PMIC GLINK USB supply detects the charger and gives
+ 	  up its input while the pumps charge.
+ 
++config CHARGER_SC8547_PPS
++	bool "PD PPS direct charging through the SC8547D"
++	depends on CHARGER_SC8547_SVOOC
++	help
++	  Say Y to build the PD PPS back-end of the SC8547D direct charging
++	  driver: a USB PD source with a programmable power supply (PPS)
++	  object is charged from through the same pumps, with the Qualcomm
++	  PMIC GLINK USB supply making the contract on the host's behalf.
++	  The back-end runs only when "pps" is in the driver's debugfs
++	  protocols mask; the SuperVOOC back-end is not changed by it.
++
++	  If unsure, say N.
++
+ config BATTERY_OLPC
+ 	tristate "One Laptop Per Child battery"
+ 	depends on OLPC_EC
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index aa7109d78749..545b45a53fd3 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -122,6 +122,8 @@ obj-$(CONFIG_CHARGER_SC2731)	+= sc2731_charger.o
+ obj-$(CONFIG_CHARGER_SC8517)	+= sc8517_charger.o
+ obj-$(CONFIG_CHARGER_SC8547)	+= sc8547_charger.o
+ obj-$(CONFIG_CHARGER_SC8547_SVOOC)	+= sc8547_svooc.o
++sc8547_svooc-y := sc8547_svooc_core.o
++sc8547_svooc-$(CONFIG_CHARGER_SC8547_PPS) += sc8547_pps.o
+ obj-$(CONFIG_OPLUS_SVOOC)	+= oplus_svooc.o
+ obj-$(CONFIG_OPLUS_SVOOC_KUNIT_TEST)	+= oplus_svooc_test.o
+ obj-$(CONFIG_SC8547_DIRECT_POLICY)	+= sc8547_direct_policy.o
+diff --git a/drivers/power/supply/sc8547_direct_policy.c b/drivers/power/supply/sc8547_direct_policy.c
+index 255e062c2353..d6688cb00c2b 100644
+--- a/drivers/power/supply/sc8547_direct_policy.c
++++ b/drivers/power/supply/sc8547_direct_policy.c
+@@ -370,5 +370,78 @@ bool sc8547_direct_second_release(const struct sc8547_sample *main,
+ }
+ EXPORT_SYMBOL_GPL(sc8547_direct_second_release);
+ 
++/**
++ * sc8547_direct_pps_apdo_usable() - a PD PPS source the pumps can charge from
++ * @min_uv: the APDO's minimum voltage
++ * @max_uv: its maximum voltage
++ * @max_ua: its maximum current
++ *
++ * Return: true when the APDO reaches down to the 5.5 V entry, up to 9.2 V,
++ * and offers the session's minimum current.
++ */
++bool sc8547_direct_pps_apdo_usable(int min_uv, int max_uv, int max_ua)
++{
++	return min_uv <= SC8547_DIRECT_PPS_APDO_MIN_UV &&
++	       max_uv >= SC8547_DIRECT_PPS_APDO_MAX_UV &&
++	       max_ua >= SC8547_DIRECT_MIN_UA;
++}
++EXPORT_SYMBOL_GPL(sc8547_direct_pps_apdo_usable);
++
++/* The request moves by the distance still to cover: 2 V down to 100 mV. */
++static int sc8547_direct_pps_step_uv(int distance_uv)
++{
++	if (distance_uv >= 2000000)
++		return 2000000;
++	if (distance_uv >= 1000000)
++		return 1000000;
++	if (distance_uv >= 500000)
++		return 500000;
++	if (distance_uv >= 200000)
++		return 200000;
++	return 100000;
++}
++
++/**
++ * sc8547_direct_pps_lift_step() - the next change of request during the lift
++ * @vbus_uv: the main pump's VBUS
++ * @target_uv: the lift target, see sc8547_direct_pps_lift_target_uv()
++ *
++ * The lift lands VBUS within a 100 mV window above the target.
++ *
++ * Return: the change to the request, positive below the target, negative
++ * above the window, 0 inside it.
++ */
++int sc8547_direct_pps_lift_step(int vbus_uv, int target_uv)
++{
++	if (vbus_uv < target_uv)
++		return sc8547_direct_pps_step_uv(target_uv - vbus_uv);
++	if (vbus_uv > target_uv + SC8547_DIRECT_PPS_LIFT_WINDOW_UV)
++		return -sc8547_direct_pps_step_uv(vbus_uv - target_uv -
++						  SC8547_DIRECT_PPS_LIFT_WINDOW_UV);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(sc8547_direct_pps_lift_step);
++
++/**
++ * sc8547_direct_pps_release_ok() - the input may be given back after PD PPS
++ * @online: what the USB supply reports: 0 gone, 1 a fixed contract, 2 a
++ *	contract the host still steers
++ * @vbus_uv: the voltage the USB supply measures
++ *
++ * The buck must never be re-enabled under a host-steered contract, and the
++ * voltage it is given back at must be one it has run at. That no pump
++ * switches is the pump driver's verified stop, which the caller has just
++ * run.
++ *
++ * Return: true when the source is gone or on a fixed contract and VBUS is at
++ * or below 9.2 V.
++ */
++bool sc8547_direct_pps_release_ok(int online, int vbus_uv)
++{
++	return (online == 0 || online == 1) &&
++	       vbus_uv <= SC8547_DIRECT_PPS_RELEASE_MAX_UV;
++}
++EXPORT_SYMBOL_GPL(sc8547_direct_pps_release_ok);
++
+ MODULE_DESCRIPTION("Direct charging envelope for the SC8547D charge pumps");
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/power/supply/sc8547_direct_policy.h b/drivers/power/supply/sc8547_direct_policy.h
+index 8e0720d10ce8..ca4ddd772587 100644
+--- a/drivers/power/supply/sc8547_direct_policy.h
++++ b/drivers/power/supply/sc8547_direct_policy.h
+@@ -2,6 +2,8 @@
+ #ifndef _SC8547_DIRECT_POLICY_H
+ #define _SC8547_DIRECT_POLICY_H
+ 
++#include <linux/errno.h>
++#include <linux/math.h>
+ #include <linux/minmax.h>
+ #include <linux/power/sc8547.h>
+ #include <linux/types.h>
+@@ -66,13 +68,56 @@ enum sc8547_direct_cold {
+ /*
+  * The PD PPS session to come: the most it plans to ask for, the input rail,
+  * which is never an operating point, how far above a request VBUS may run
+- * before the grant, and the window in which its buck may be seen idle.
++ * before the grant, the measured input voltage (VAC or VBUS at the pump)
++ * that stops the session whatever was asked for, and the window in which
++ * its buck may be seen idle.
+  */
+ #define SC8547_DIRECT_PPS_CAP_UV		9500000
+ #define SC8547_DIRECT_RAIL_UV			10000000
+ #define SC8547_DIRECT_PPS_PREGRANT_MARGIN_UV	200000
++#define SC8547_DIRECT_PPS_MEASURED_MAX_UV	10200000
+ #define SC8547_DIRECT_PPS_QUIET_MIN_UV		4500000
+ #define SC8547_DIRECT_PPS_QUIET_MAX_UV		9500000
++/*
++ * A PD PPS source is usable when its APDO reaches down to the 5.5 V entry
++ * and up to 9.2 V, twice the 4.48 V end of charge plus the lift, and offers
++ * the session's minimum current (SC8547_DIRECT_MIN_UA).
++ */
++#define SC8547_DIRECT_PPS_APDO_MIN_UV		5500000
++#define SC8547_DIRECT_PPS_APDO_MAX_UV		9200000
++/*
++ * The lift: before a pump is enabled, VBUS is brought to twice the gauge's
++ * battery voltage plus a margin and is in place within a 100 mV window above
++ * the target. The request steps by distance, 2 V down to 100 mV, and the
++ * lift fails after three overshoots or ten seconds.
++ */
++#define SC8547_DIRECT_PPS_LIFT_WINDOW_UV	100000
++#define SC8547_DIRECT_PPS_LIFT_OVERSHOOTS	3
++#define SC8547_DIRECT_PPS_LIFT_MS		10000
++/*
++ * While a contract is held: the measured bus moving by more than this
++ * between two polls with the request unchanged means the contract moved;
++ * below twice the battery voltage less 100 mV, or below 4.5 V, it is lost.
++ */
++#define SC8547_DIRECT_PPS_MOVE_UV		300000
++#define SC8547_DIRECT_PPS_LOST_MARGIN_UV	100000
++#define SC8547_DIRECT_PPS_LOST_UV		4500000
++/* Battery data older than this, or a request write outstanding longer, stops. */
++#define SC8547_DIRECT_PPS_BAT_STALE_MS		2000
++#define SC8547_DIRECT_PPS_WRITE_STALE_MS	1500
++/*
++ * The exit: the input is given back only with the source on a fixed
++ * contract or gone, VBUS at or below the buck's proven 9.2 V (normally the
++ * 5.5 V the 5 V exit lands at), and no pump switching.
++ */
++#define SC8547_DIRECT_PPS_EXIT_UV		5500000
++#define SC8547_DIRECT_PPS_RELEASE_MAX_UV	9200000
++/* The bench sweep of a held request moves in 200 mV steps. */
++#define SC8547_DIRECT_PPS_SWEEP_UV		200000
++/* The source's request granularity: the USB supply rounds a request down to it. */
++#define SC8547_DIRECT_PPS_REQUEST_STEP_UV	20000
++/* Attempts on one attach before the source is refused. */
++#define SC8547_DIRECT_PPS_ATTEMPTS		3
+ 
+ enum sc8547_direct_therm {
+ 	SC8547_DIRECT_USB_CONNECTOR,
+@@ -130,6 +175,9 @@ bool sc8547_direct_second_shared(const struct sc8547_sample *main,
+ 				 const struct sc8547_sample *second);
+ bool sc8547_direct_second_release(const struct sc8547_sample *main,
+ 				  const struct sc8547_sample *second);
++bool sc8547_direct_pps_apdo_usable(int min_uv, int max_uv, int max_ua);
++int sc8547_direct_pps_lift_step(int vbus_uv, int target_uv);
++bool sc8547_direct_pps_release_ok(int online, int vbus_uv);
+ 
+ /**
+  * sc8547_direct_vbat_uv() - the battery voltage the taper follows
+@@ -198,4 +246,203 @@ static inline int sc8547_direct_pps_pregrant_max_uv(int request_uv)
+ 		   SC8547_DIRECT_RAIL_UV);
+ }
+ 
++/**
++ * sc8547_direct_pps_cap_uv() - the most a PD PPS session asks the source for
++ * @apdo_max_uv: the APDO's maximum voltage
++ *
++ * Return: the lower of the APDO's maximum and the session's planned 9.5 V.
++ */
++static inline int sc8547_direct_pps_cap_uv(int apdo_max_uv)
++{
++	return min(apdo_max_uv, SC8547_DIRECT_PPS_CAP_UV);
++}
++
++/**
++ * sc8547_direct_pps_lift_target_uv() - where the lift brings VBUS
++ * @vbat_uv: the gauge's battery voltage
++ * @delta_uv: the margin above twice the battery voltage
++ *
++ * Return: the lift target.
++ */
++static inline int sc8547_direct_pps_lift_target_uv(int vbat_uv, int delta_uv)
++{
++	return 2 * vbat_uv + delta_uv;
++}
++
++/**
++ * sc8547_direct_pps_lift_failed() - the lift has not landed in time
++ * @overshoots: polls that found VBUS above the window so far
++ * @elapsed_ms: time since the lift began
++ *
++ * Return: true after three overshoots or ten seconds.
++ */
++static inline bool sc8547_direct_pps_lift_failed(unsigned int overshoots,
++						 int elapsed_ms)
++{
++	return overshoots >= SC8547_DIRECT_PPS_LIFT_OVERSHOOTS ||
++	       elapsed_ms >= SC8547_DIRECT_PPS_LIFT_MS;
++}
++
++/**
++ * sc8547_direct_pps_moved() - the contract moved under an unchanged request
++ * @prev_vbus_uv: the pump's VBUS at the previous poll
++ * @vbus_uv: its VBUS now
++ *
++ * Return: true when the bus moved by more than 300 mV.
++ */
++static inline bool sc8547_direct_pps_moved(int prev_vbus_uv, int vbus_uv)
++{
++	return abs(vbus_uv - prev_vbus_uv) > SC8547_DIRECT_PPS_MOVE_UV;
++}
++
++/**
++ * sc8547_direct_pps_lost() - the contract is gone from under the pumps
++ * @vbus_uv: the main pump's VBUS
++ * @vbat_uv: the gauge's battery voltage
++ *
++ * A source that hard-reset or was unplugged leaves the bus below what a 2:1
++ * pump could ever run from.
++ *
++ * Return: true below twice the battery voltage less 100 mV, or below 4.5 V.
++ */
++static inline bool sc8547_direct_pps_lost(int vbus_uv, int vbat_uv)
++{
++	return vbus_uv < 2 * vbat_uv - SC8547_DIRECT_PPS_LOST_MARGIN_UV ||
++	       vbus_uv < SC8547_DIRECT_PPS_LOST_UV;
++}
++
++/**
++ * sc8547_direct_pps_stale() - the session has lost touch with the firmware
++ * @bat_age_ms: how old the battery reading is
++ * @write_age_ms: how long a request write has been outstanding, or a negative
++ *	number when none is
++ *
++ * Return: true when the battery data is more than 2 s old or a request write
++ * has been outstanding for more than 1.5 s.
++ */
++static inline bool sc8547_direct_pps_stale(int bat_age_ms, int write_age_ms)
++{
++	return bat_age_ms > SC8547_DIRECT_PPS_BAT_STALE_MS ||
++	       write_age_ms > SC8547_DIRECT_PPS_WRITE_STALE_MS;
++}
++
++/**
++ * sc8547_direct_pps_measured_ok() - the pump's input is under the measured maximum
++ * @vac_uv: the main pump's VAC
++ * @vbus_uv: its VBUS
++ *
++ * Whatever was asked of the source, neither pin may read above 10.2 V.
++ *
++ * Return: true when both are at or below it.
++ */
++static inline bool sc8547_direct_pps_measured_ok(int vac_uv, int vbus_uv)
++{
++	return vac_uv <= SC8547_DIRECT_PPS_MEASURED_MAX_UV &&
++	       vbus_uv <= SC8547_DIRECT_PPS_MEASURED_MAX_UV;
++}
++
++/**
++ * sc8547_direct_pps_ceiling_uv() - what has been asked of the source
++ * @sent_uv: the request the firmware last acknowledged
++ * @req_uv: the request on its way to the firmware, if @writing
++ * @writing: a request write is in flight
++ * @prev_uv: the request acknowledged before @sent_uv
++ * @settled: @sent_uv was acknowledged more than a second ago
++ *
++ * The bus follows a request from the moment the write is issued, and may
++ * still be at the request before a change for a moment; the ceiling of
++ * sc8547_direct_pps_pregrant_max_uv() is measured from the highest of what
++ * the source may legitimately be at.
++ *
++ * Return: the highest of the three requests that still apply.
++ */
++static inline int sc8547_direct_pps_ceiling_uv(int sent_uv, int req_uv, bool writing,
++					       int prev_uv, bool settled)
++{
++	return max3(sent_uv, writing ? req_uv : 0, settled ? 0 : prev_uv);
++}
++
++/**
++ * sc8547_direct_pps_lift_request_uv() - the next request of the lift
++ * @sent_uv: the request in force
++ * @step_uv: the change, see sc8547_direct_pps_lift_step()
++ * @apdo_min_uv: the APDO's minimum voltage
++ * @cap_uv: the session's cap, see sc8547_direct_pps_cap_uv()
++ *
++ * Return: @sent_uv moved by @step_uv, kept within the APDO's minimum and the
++ * cap.
++ */
++static inline int sc8547_direct_pps_lift_request_uv(int sent_uv, int step_uv,
++						    int apdo_min_uv, int cap_uv)
++{
++	return clamp(sent_uv + step_uv, apdo_min_uv, cap_uv);
++}
++
++/**
++ * sc8547_direct_pps_attempt_counts() - an attempt that counts against the source
++ * @error: the errno the session stopped with
++ *
++ * A contract lost (-ENOLINK) or gone with the source (-ENOTCONN), moved or
++ * changed (-EPROTO), refused by the firmware (-EREMOTEIO), timed out
++ * (-ETIMEDOUT), gone from the supply's view (-EOPNOTSUPP) or entered without
++ * the host's input vote (-EBUSY) counts; a thermal or window stop, stale
++ * data, the service down and a normal end do not.
++ *
++ * Return: true when the attempt counts.
++ */
++static inline bool sc8547_direct_pps_attempt_counts(int error)
++{
++	return error == -ENOTCONN || error == -ENOLINK || error == -EPROTO ||
++	       error == -EREMOTEIO || error == -ETIMEDOUT || error == -EOPNOTSUPP ||
++	       error == -EBUSY;
++}
++
++/**
++ * sc8547_direct_pps_attempts_refused() - the attempts on one attach are used up
++ * @attempts: how many have counted, see sc8547_direct_pps_attempt_counts()
++ *
++ * Return: true from the third attempt on.
++ */
++static inline bool sc8547_direct_pps_attempts_refused(unsigned int attempts)
++{
++	return attempts >= SC8547_DIRECT_PPS_ATTEMPTS;
++}
++
++/**
++ * sc8547_direct_pps_sweep_target_uv() - where a bench sweep may take the request
++ * @sweep_uv: the voltage the bench asked for
++ * @lift_target_uv: the lift target the lift landed at, see
++ *	sc8547_direct_pps_lift_target_uv()
++ * @cap_uv: the session's cap, see sc8547_direct_pps_cap_uv()
++ *
++ * The request is never swept below the lift target, where the contract would
++ * read as lost, and never above the cap, which binds even when the lift
++ * target itself is above it. A target below the cap is raised to the
++ * source's 20 mV granularity, so that the request the supply sends is the
++ * one recorded.
++ *
++ * Return: @sweep_uv raised to the lift target and to a 20 mV step, then
++ * limited to the cap.
++ */
++static inline int sc8547_direct_pps_sweep_target_uv(int sweep_uv, int lift_target_uv,
++						    int cap_uv)
++{
++	return min(roundup(max(sweep_uv, lift_target_uv), SC8547_DIRECT_PPS_REQUEST_STEP_UV),
++		   cap_uv);
++}
++
++/**
++ * sc8547_direct_pps_sweep_uv() - one bench step of a held request
++ * @sent_uv: the request in force
++ * @target_uv: where the bench wants it, see sc8547_direct_pps_sweep_target_uv()
++ *
++ * Return: the request one 200 mV step closer to @target_uv, never past it.
++ */
++static inline int sc8547_direct_pps_sweep_uv(int sent_uv, int target_uv)
++{
++	if (target_uv > sent_uv)
++		return min(sent_uv + SC8547_DIRECT_PPS_SWEEP_UV, target_uv);
++	return max(sent_uv - SC8547_DIRECT_PPS_SWEEP_UV, target_uv);
++}
++
+ #endif
+diff --git a/drivers/power/supply/sc8547_direct_policy_test.c b/drivers/power/supply/sc8547_direct_policy_test.c
+index 512e01dd4069..9abe29b9c138 100644
+--- a/drivers/power/supply/sc8547_direct_policy_test.c
++++ b/drivers/power/supply/sc8547_direct_policy_test.c
+@@ -58,8 +58,24 @@ static void sc8547_direct_test_constants(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_CAP_UV, 9500000);
+ 	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_RAIL_UV, 10000000);
+ 	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_PREGRANT_MARGIN_UV, 200000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_MEASURED_MAX_UV, 10200000);
+ 	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_QUIET_MIN_UV, 4500000);
+ 	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_QUIET_MAX_UV, 9500000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_APDO_MIN_UV, 5500000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_APDO_MAX_UV, 9200000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_LIFT_WINDOW_UV, 100000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_LIFT_OVERSHOOTS, 3);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_LIFT_MS, 10000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_MOVE_UV, 300000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_LOST_MARGIN_UV, 100000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_LOST_UV, 4500000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_BAT_STALE_MS, 2000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_WRITE_STALE_MS, 1500);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_EXIT_UV, 5500000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_RELEASE_MAX_UV, 9200000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_SWEEP_UV, 200000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_REQUEST_STEP_UV, 20000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_ATTEMPTS, 3);
+ 
+ 	/*
+ 	 * Soft to hard: usb connector 60-70, battery connector 60-70,
+@@ -783,6 +799,251 @@ static void sc8547_direct_test_pregrant(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, max, SC8547_DIRECT_RAIL_UV);
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_pregrant_ok(false, 10000000, max), 0);
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_pregrant_ok(false, 10000001, max), -EPROTO);
++
++	/*
++	 * The request the ceiling is measured from: the acknowledged one, the
++	 * one being written, and for a second the one before a change.
++	 */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_ceiling_uv(8200000, 8200000, false, 8000000, true),
++			8200000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_ceiling_uv(8200000, 8400000, true, 8000000, true),
++			8400000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_ceiling_uv(8200000, 8400000, false, 8000000, true),
++			8200000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_ceiling_uv(8200000, 8200000, false, 8600000, false),
++			8600000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_ceiling_uv(8200000, 8200000, false, 8600000, true),
++			8200000);
++	/* A step down keeps the higher request as the ceiling while it is written. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_ceiling_uv(8200000, 7800000, true, 8000000, true),
++			8200000);
++	/* Before the first request the bus is the fixed contract's, up to 9.5 V. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_ceiling_uv(0, 0, false, 9500000, false), 9500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_ceiling_uv(5500000, 5500000, false, 9500000, false),
++			9500000);
++
++	/* Whatever was asked for: VAC and VBUS at the pump at or below 10.2 V. */
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_measured_ok(8200000, 8200000));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_measured_ok(10200000, 10200000));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_measured_ok(10200001, 8200000));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_measured_ok(8200000, 10200001));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_measured_ok(12000000, 12000000));
++}
++
++/* An APDO is usable from 5.5 V or below up to 9.2 V or above, at 1.5 A or more. */
++static void sc8547_direct_test_pps_apdo(struct kunit *test)
++{
++	/* The Anker's object: 5 to 11 V at 5 A. */
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_apdo_usable(5000000, 11000000, 5000000));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_apdo_usable(5500000, 9200000, 1500000));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_apdo_usable(5500001, 9200000, 1500000));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_apdo_usable(5500000, 9199999, 1500000));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_apdo_usable(5500000, 9200000, 1499999));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_apdo_usable(3300000, 21000000, 3000000));
++	/* A 3.3 to 5.9 V object, and no object at all. */
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_apdo_usable(3300000, 5900000, 3000000));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_apdo_usable(0, 0, 0));
++}
++
++/*
++ * The lift target is twice the gauge's voltage plus the margin, the cap the
++ * lower of the APDO and 9.5 V, the step by distance, the window 100 mV.
++ */
++static void sc8547_direct_test_pps_lift(struct kunit *test)
++{
++	/* 2 x 4.000 V + 150 mV; stock's 450 mV fallback. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_target_uv(4000000, 150000), 8150000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_target_uv(4000000, 450000), 8450000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_target_uv(4480000, 150000), 9110000);
++
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_cap_uv(11000000), 9500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_cap_uv(9500000), 9500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_cap_uv(9499999), 9499999);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_cap_uv(9200000), 9200000);
++
++	/* Below the target: 2 V, 1 V, 500, 200 and 100 mV by distance. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(5500000, 8150000), 2000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(6150000, 8150000), 2000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(6150001, 8150000), 1000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(7150000, 8150000), 1000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(7150001, 8150000), 500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(7650000, 8150000), 500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(7650001, 8150000), 200000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(7950000, 8150000), 200000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(7950001, 8150000), 100000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(8149999, 8150000), 100000);
++	/* The window [target, target + 100 mV]. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(8150000, 8150000), 0);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(8200000, 8150000), 0);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(8250000, 8150000), 0);
++	/*
++	 * Above it: the same ladder, downwards, by the distance above the
++	 * window's top. The plan's "-step when above" names no reference; this
++	 * driver measures from the window's top (the factory driver measures
++	 * from the target), so 8.449999 V is 199 999 uV above the window and
++	 * steps 100 mV down where a target-referenced ladder would step 200 mV.
++	 */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(8250001, 8150000), -100000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(8449999, 8150000), -100000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(8450000, 8150000), -200000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(8749999, 8150000), -200000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(8750000, 8150000), -500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(9249999, 8150000), -500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(9250000, 8150000), -1000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(10249999, 8150000), -1000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_step(10250000, 8150000), -2000000);
++
++	/* The request moves by the step and stays within the APDO's minimum and the cap. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_request_uv(5500000, 2000000, 5000000, 9500000),
++			7500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_request_uv(9399999, 100000, 5000000, 9500000),
++			9499999);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_request_uv(9400000, 100000, 5000000, 9500000),
++			9500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_request_uv(9400000, 100001, 5000000, 9500000),
++			9500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_request_uv(9400000, 200000, 5000000, 9500000),
++			9500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_request_uv(9500000, 100000, 5000000, 9500000),
++			9500000);
++	/* A 9.2 V object binds at its own cap. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_request_uv(9100000, 100000, 5000000, 9200000),
++			9200000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_request_uv(9100000, 200000, 5000000, 9200000),
++			9200000);
++	/* Downwards, never below the APDO's minimum. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_request_uv(5600000, -100000, 5500000, 9500000),
++			5500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_request_uv(5500000, -100000, 5500000, 9500000),
++			5500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_lift_request_uv(5500000, -100000, 5000000, 9500000),
++			5400000);
++
++	/* Three overshoots or ten seconds end the lift. */
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_lift_failed(0, 0));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_lift_failed(2, 9999));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_lift_failed(3, 0));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_lift_failed(0, 10000));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_lift_failed(5, 20000));
++}
++
++/* The contract moved by more than 300 mV, or is gone from under the pumps. */
++static void sc8547_direct_test_pps_contract(struct kunit *test)
++{
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_moved(8200000, 8200000));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_moved(8200000, 8500000));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_moved(8200000, 8500001));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_moved(8200000, 7900000));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_moved(8200000, 7899999));
++
++	/* Twice the gauge's 4.0 V less 100 mV is 7.9 V. */
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_lost(7900000, 4000000));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_lost(7899999, 4000000));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_lost(8200000, 4000000));
++	/* A low gauge reading does not let the bus fall below 4.5 V. */
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_lost(4500000, 2000000));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_lost(4499999, 2000000));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_lost(0, 4000000));
++}
++
++/* Battery data older than 2 s, or a request write outstanding longer than 1.5 s. */
++static void sc8547_direct_test_pps_stale(struct kunit *test)
++{
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_stale(0, -1));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_stale(2000, -1));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_stale(2001, -1));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_stale(500, 1500));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_stale(500, 1501));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_stale(500, 0));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_stale(5000, 5000));
++}
++
++/*
++ * The input goes back only with the source gone or on a fixed contract and
++ * VBUS at or below 9.2 V; the pumps being off is the pump driver's word.
++ */
++static void sc8547_direct_test_pps_release(struct kunit *test)
++{
++	/* The usual exit: 5 V on a fixed contract. */
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_release_ok(1, 5000000));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_release_ok(1, 9200000));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_release_ok(1, 9200001));
++	/* The source gone: the plug event releases, under the same 9.2 V bound. */
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_release_ok(0, 0));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_release_ok(0, 230000));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_release_ok(0, 9200000));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_release_ok(0, 9200001));
++	/* A fixed contract at 0 V is within the bound. */
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_release_ok(1, 0));
++	/* A contract the host still steers never does, whatever the voltage. */
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_release_ok(2, 5000000));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_release_ok(2, 0));
++}
++
++/*
++ * The attempts on one attach: which stops count, and the third refuses the
++ * source.
++ */
++static void sc8547_direct_test_pps_attempts(struct kunit *test)
++{
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_attempt_counts(-ENOTCONN));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_attempt_counts(-ENOLINK));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_attempt_counts(-EPROTO));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_attempt_counts(-EREMOTEIO));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_attempt_counts(-ETIMEDOUT));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_attempt_counts(-EOPNOTSUPP));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_attempt_counts(-EBUSY));
++	/* A normal end, a thermal or window stop, stale data, the service down, an I2C fault. */
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_attempt_counts(0));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_attempt_counts(-ERANGE));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_attempt_counts(-ESTALE));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_attempt_counts(-EAGAIN));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_attempt_counts(-ENODEV));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_attempt_counts(-EIO));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_attempt_counts(-ESHUTDOWN));
++
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_attempts_refused(0));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_attempts_refused(2));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_attempts_refused(3));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_attempts_refused(4));
++}
++
++/*
++ * The bench sweep is bounded by the landed lift target below and the cap
++ * above, the cap last, aligned to the source's 20 mV step, and moves the
++ * held request by 200 mV toward it, never past.
++ */
++static void sc8547_direct_test_pps_sweep(struct kunit *test)
++{
++	/* The Anker's cap, 9.5 V, over a 8.15 V lift target. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_sweep_target_uv(9500000, 8150000, 9500000),
++			9500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_sweep_target_uv(9600000, 8150000, 9500000),
++			9500000);
++	/* Below the lift target: the target, raised to the 20 mV step. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_sweep_target_uv(6000000, 8150000, 9500000),
++			8160000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_sweep_target_uv(6000000, 8140000, 9500000),
++			8140000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_sweep_target_uv(6000000, 8140001, 9500000),
++			8160000);
++	/* A 9.2 V object with the lift target above its cap: the cap binds, last. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_sweep_target_uv(9000000, 9250000, 9200000),
++			9200000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_sweep_target_uv(9000000, 8200000, 9200000),
++			9000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_sweep_target_uv(6000000, 8200000, 9200000),
++			8200000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_sweep_target_uv(9190000, 8200000, 9200000),
++			9200000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_sweep_target_uv(9190001, 8200000, 9200000),
++			9200000);
++
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_sweep_uv(8200000, 9500000), 8400000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_sweep_uv(9400000, 9500000), 9500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_sweep_uv(9500000, 9500000), 9500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_sweep_uv(9500000, 8200000), 9300000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_sweep_uv(8300000, 8200000), 8200000);
+ }
+ 
+ static void sc8547_direct_test_class(struct kunit *test)
+@@ -825,6 +1086,13 @@ static struct kunit_case sc8547_direct_test_cases[] = {
+ 	KUNIT_CASE(sc8547_direct_test_second),
+ 	KUNIT_CASE(sc8547_direct_test_quiet),
+ 	KUNIT_CASE(sc8547_direct_test_pregrant),
++	KUNIT_CASE(sc8547_direct_test_pps_apdo),
++	KUNIT_CASE(sc8547_direct_test_pps_lift),
++	KUNIT_CASE(sc8547_direct_test_pps_contract),
++	KUNIT_CASE(sc8547_direct_test_pps_stale),
++	KUNIT_CASE(sc8547_direct_test_pps_release),
++	KUNIT_CASE(sc8547_direct_test_pps_attempts),
++	KUNIT_CASE(sc8547_direct_test_pps_sweep),
+ 	{}
+ };
+ 
+diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
+new file mode 100644
+index 000000000000..57faf5a202a8
+--- /dev/null
++++ b/drivers/power/supply/sc8547_pps.c
+@@ -0,0 +1,1221 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PD PPS direct charging through the SC8547D pumps: the second back-end of
++ * the session in sc8547_svooc_core.c, for a USB PD source with a
++ * programmable power supply object.
++ *
++ * The firmware holds the contract and the buck; the Qualcomm USB supply lets
++ * the host program the source with tcpm's online values: online 2 enters a
++ * contract (here at 5.5 V and 1 A), VOLTAGE_NOW moves it, online 1 returns
++ * to a fixed object (here the 5 V one). Each of those is a firmware round
++ * trip of up to a second, so the handoff, the entry, the readings under a
++ * contract and every request write run in a slow worker of their own (the
++ * gate's object reads and the exit's writes stay in the session worker): the
++ * 50 ms tick never waits for the firmware, and a firmware that stops
++ * answering shows up as stale data, not as a missed pump sample. The lift
++ * brings VBUS to twice the battery voltage with the pumps off, and this
++ * back-end holds it there without enabling a pump: the switching flights
++ * come after the lift and the exit have been flown.
++ */
++#include <linux/bits.h>
++#include <linux/debugfs.h>
++#include <linux/device.h>
++#include <linux/errno.h>
++#include <linux/jiffies.h>
++#include <linux/minmax.h>
++#include <linux/mutex.h>
++#include <linux/power/sc8547.h>
++#include <linux/power_supply.h>
++#include <linux/seq_file.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/workqueue.h>
++
++#include "sc8547_direct_policy.h"
++#include "sc8547_svooc.h"
++
++/*
++ * The USB supply's online values (tcpm's: 1 a fixed contract, 2 one the host
++ * steers), the entry it makes (5.5 V at 1 A) and the session's timings. The
++ * supply is sampled every 100 ms during the handoff, the battery every
++ * 500 ms and the supply every second while a contract is held; the pump's
++ * bus is polled every 500 ms; an unchanged request is re-written every 5 s;
++ * the bus is given a second to follow a request; the held request is swept
++ * in the bench's 200 mV steps 5 s apart; the exit waits 3 s for the bus to
++ * fall, twice, and re-requests 5 V every 5 s when it does not; the hold
++ * lasts 60 s by default and 600 s at most.
++ */
++#define SVOOC_PPS_FIXED_ONLINE	1
++#define SVOOC_PPS_STEERED_ONLINE 2
++#define SVOOC_PPS_ENTRY_UV	5500000
++#define SVOOC_PPS_ENTRY_UA	1000000
++#define SVOOC_PPS_QUIET_MS	100
++#define SVOOC_PPS_BAT_MS	500
++#define SVOOC_PPS_USB_MS	1000
++#define SVOOC_PPS_POLL_MS	500
++#define SVOOC_PPS_KEEPALIVE_MS	5000
++#define SVOOC_PPS_SETTLE_MS	1000
++#define SVOOC_PPS_SWEEP_MS	5000
++#define SVOOC_PPS_EXIT_MS	3000
++#define SVOOC_PPS_EXIT_ROUNDS	2
++#define SVOOC_PPS_REREQUEST_MS	5000
++#define SVOOC_PPS_AGAIN_MS	1000
++#define SVOOC_PPS_HOLD_MS	60000
++#define SVOOC_PPS_HOLD_MAX_MS	600000
++#define SVOOC_PPS_DELTA_UV	150000
++#define SVOOC_PPS_DELTA_ALT_UV	450000
++/* Retries of a lift that ran out of time, on one attach. */
++#define SVOOC_PPS_RETRIES	1
++
++/**
++ * struct svooc_pps - a PD PPS session beside the shared session state
++ * @sv: the session.
++ * @work: the slow worker: every firmware round trip while the input is handed
++ *	off and a contract is held.
++ * @apdo_min_uv: the source's programmable object, read before the session.
++ * @apdo_max_uv: its maximum voltage.
++ * @apdo_max_ua: its maximum current.
++ * @cap_uv: the most this session asks for, the lower of the APDO and 9.5 V.
++ * @delta_uv: the lift's margin above twice the battery voltage, from debugfs.
++ * @hold_ms: how long the lifted bus is held with the pumps off, from debugfs.
++ * @sweep_uv: a bench target the held request is swept to, from debugfs; 0 none.
++ * @req_uv: the voltage the session wants the source at.
++ * @req_ua: the current it wants in the request.
++ * @sent_uv: the voltage last acknowledged by the firmware.
++ * @sent_ua: the current last acknowledged.
++ * @prev_uv: the voltage acknowledged before @sent_uv; the bus may still be
++ *	there for a moment.
++ * @sent_at: when @sent_uv was acknowledged; a keep-alive leaves it alone.
++ * @alive_at: when the firmware last acknowledged any request write.
++ * @writing: a request write is in flight, since @write_at.
++ * @write_at: when it was issued.
++ * @result: the last firmware result of a request, entry or exit write.
++ * @rewrites: unchanged requests re-written as keep-alives.
++ * @steps: requests that changed the voltage.
++ * @overshoots: polls of the lift that found VBUS above the window.
++ * @cap_warned: the lift was told once that the cap binds below its target.
++ * @landed_uv: the lift target when the lift landed; the sweep's floor.
++ * @bat_at: when @sv->bat was last read by the slow worker.
++ * @usb_at: when the supply was last read.
++ * @usb_online: the supply's online value then.
++ * @usb_uv: its voltage then.
++ * @usb_ua: its current then.
++ * @not_held: supply reads in a row that did not report the steered contract.
++ * @usb_offline: the supply reported offline twice in a row.
++ * @poll_at: the last 500 ms poll of the pump's bus.
++ * @poll_vbus_uv: the pump's VBUS at that poll.
++ * @lift_since: when the lift began.
++ * @hold_since: when the hold began, or the held request last changed.
++ * @sweep_at: when the held request was last swept.
++ * @regs: the pump's status registers at the end of the lift.
++ * @read_regs: the slow worker is to read them.
++ * @lifted: they were read in this session.
++ * @suspend: the slow worker is to suspend the buck input.
++ * @suspended: the firmware acknowledged the suspension; the quiet samples
++ *	have their 400 ms from then.
++ * @entering: the contract is being entered; the handoff may not time out.
++ * @entry_failed: the firmware refused the entry; the source is refused.
++ * @exit_round: how many times the exit asked for 5 V, 0 before it began.
++ * @exit_at: when it last did.
++ * @exit_busy: the supply once refused to release the input of a source
++ *	already gone; its own plug-out path is expected to let the next try
++ *	through.
++ * @held: the exit leaves the input suspended for now.
++ * @again_said: a transient of the exit (the service down, the supply
++ *	unreadable) has been said this session.
++ * @held_said: a hold has been said this session, at err.
++ * @stuck_said: the stuck pump has been said this session, at crit.
++ * @counted: the attempt was counted when its exit began.
++ * @attempts: attempts on this attach that ended in a lost or refused
++ *	contract, an offline or a timeout.
++ * @refused: the source is refused until it has been gone for 2 s.
++ * @offline_seen: the supply was seen offline since @offline_at.
++ * @offline_at: when it was first seen offline.
++ */
++struct svooc_pps {
++	struct sc8547_svooc *sv;
++	struct delayed_work work;
++	int apdo_min_uv;
++	int apdo_max_uv;
++	int apdo_max_ua;
++	int cap_uv;
++	int delta_uv;
++	unsigned int hold_ms;
++	int sweep_uv;
++	int req_uv;
++	int req_ua;
++	int sent_uv;
++	int sent_ua;
++	int prev_uv;
++	unsigned long sent_at;
++	unsigned long alive_at;
++	bool writing;
++	unsigned long write_at;
++	int result;
++	unsigned int rewrites;
++	unsigned int steps;
++	unsigned int overshoots;
++	bool cap_warned;
++	int landed_uv;
++	unsigned long bat_at;
++	unsigned long usb_at;
++	int usb_online;
++	int usb_uv;
++	int usb_ua;
++	unsigned int not_held;
++	bool usb_offline;
++	unsigned long poll_at;
++	int poll_vbus_uv;
++	unsigned long lift_since;
++	unsigned long hold_since;
++	unsigned long sweep_at;
++	struct sc8547_status regs;
++	bool read_regs;
++	bool lifted;
++	bool suspend;
++	bool suspended;
++	bool entering;
++	bool entry_failed;
++	unsigned int exit_round;
++	unsigned long exit_at;
++	bool exit_busy;
++	bool held;
++	bool again_said;
++	bool held_said;
++	bool stuck_said;
++	bool counted;
++	unsigned int attempts;
++	bool refused;
++	bool offline_seen;
++	unsigned long offline_at;
++};
++
++static const struct svooc_adapter_ops svooc_pps_ops;
++
++/* Under the lock: the slow worker runs only while a PPS session is on. */
++static bool svooc_pps_session(struct sc8547_svooc *sv)
++{
++	return sv->ops == &svooc_pps_ops && sv->state >= SVOOC_SUSPEND &&
++	       sv->state <= SVOOC_PPS_HOLD;
++}
++
++static int svooc_pps_read_usb(struct sc8547_svooc *sv, int *online, int *uv, int *ua)
++{
++	int ret;
++
++	ret = svooc_get(sv->usb, POWER_SUPPLY_PROP_ONLINE, online);
++	if (!ret)
++		ret = svooc_get(sv->usb, POWER_SUPPLY_PROP_VOLTAGE_NOW, uv);
++	if (!ret)
++		ret = svooc_get(sv->usb, POWER_SUPPLY_PROP_CURRENT_NOW, ua);
++	return ret;
++}
++
++/* The source's programmable object, as the USB supply reports it. */
++static int svooc_pps_read_apdo(struct sc8547_svooc *sv, int *min_uv, int *max_uv,
++			       int *max_ua)
++{
++	int ret;
++
++	ret = svooc_get(sv->usb, POWER_SUPPLY_PROP_VOLTAGE_MIN, min_uv);
++	if (!ret)
++		ret = svooc_get(sv->usb, POWER_SUPPLY_PROP_VOLTAGE_MAX, max_uv);
++	if (!ret)
++		ret = svooc_get(sv->usb, POWER_SUPPLY_PROP_CURRENT_MAX, max_ua);
++	return ret;
++}
++
++static int svooc_pps_set_online(struct sc8547_svooc *sv, int online)
++{
++	union power_supply_propval val = { .intval = online };
++
++	return power_supply_set_property(sv->usb, POWER_SUPPLY_PROP_ONLINE, &val);
++}
++
++/* One request: the supply sends the voltage and the last current as a pair. */
++static int svooc_pps_request(struct sc8547_svooc *sv, int uv)
++{
++	union power_supply_propval val = { .intval = uv };
++
++	return power_supply_set_property(sv->usb, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
++}
++
++/*
++ * The source stays refused, and its attempts counted, until it has been
++ * gone for two seconds: a source that resets on every attempt would
++ * otherwise be tried again at each return, with the buck suspended each
++ * time. Called with the supply's online value just read, in IDLE and DONE,
++ * whatever the charge mode: an unplug under Standard clears the record too.
++ */
++void svooc_pps_offline(struct sc8547_svooc *sv, int online)
++{
++	struct svooc_pps *p = sv->pps;
++	unsigned long reset_at;
++
++	mutex_lock(&sv->lock);
++	if (!p->attempts && !p->refused) {
++		p->offline_seen = false;
++	} else if (online) {
++		p->offline_seen = false;
++	} else if (!p->offline_seen) {
++		p->offline_seen = true;
++		p->offline_at = jiffies;
++		mod_delayed_work(system_highpri_wq, &sv->work,
++				 msecs_to_jiffies(SVOOC_PLUG_MS));
++	} else {
++		reset_at = p->offline_at + msecs_to_jiffies(SVOOC_PLUG_MS);
++		if (time_after_eq(jiffies, reset_at)) {
++			dev_info(sv->dev, "PD PPS source gone for %u ms: attempts start over\n",
++				 jiffies_to_msecs(jiffies - p->offline_at));
++			p->attempts = 0;
++			p->refused = false;
++			p->offline_seen = false;
++		} else {
++			mod_delayed_work(system_highpri_wq, &sv->work, reset_at - jiffies);
++		}
++	}
++	mutex_unlock(&sv->lock);
++}
++
++/* In IDLE, before the mode gate: a recorded source is watched for its unplug. */
++void svooc_pps_idle(struct sc8547_svooc *sv)
++{
++	bool recorded;
++	int online;
++
++	mutex_lock(&sv->lock);
++	recorded = sv->pps->attempts || sv->pps->refused;
++	mutex_unlock(&sv->lock);
++	if (recorded && !svooc_get(sv->usb, POWER_SUPPLY_PROP_ONLINE, &online))
++		svooc_pps_offline(sv, online);
++}
++
++/*
++ * The IDLE gate: a source on a fixed contract (the 9 V one on this board)
++ * that the firmware classifies PD_PPS, whose object the supply reports as
++ * usable, with pps in the protocols mask and nothing retained against it.
++ * The object is read here, so an unusable source costs no transition; a
++ * supply that reports no object yet (minimum equal to maximum) is asked
++ * again at the next event.
++ */
++const struct svooc_adapter_ops *svooc_pps_adapter(struct sc8547_svooc *sv, int online,
++						  int type)
++{
++	struct svooc_pps *p = sv->pps;
++	int min_uv, max_uv, max_ua;
++	bool refused;
++
++	if (online != SVOOC_PPS_FIXED_ONLINE || type != POWER_SUPPLY_USB_TYPE_PD_PPS ||
++	    !(READ_ONCE(sv->protocols) & SVOOC_PROTOCOL_PPS))
++		return NULL;
++	mutex_lock(&sv->lock);
++	refused = p->refused || sc8547_direct_pps_attempts_refused(p->attempts);
++	mutex_unlock(&sv->lock);
++	if (refused)
++		return NULL;
++	if (svooc_pps_read_apdo(sv, &min_uv, &max_uv, &max_ua))
++		return NULL;
++	if (min_uv == max_uv)
++		return NULL;
++	mutex_lock(&sv->lock);
++	if (!sc8547_direct_pps_apdo_usable(min_uv, max_uv, max_ua)) {
++		dev_info(sv->dev, "PD PPS source refused: %d-%d mV %d mA is not usable\n",
++			 min_uv / 1000, max_uv / 1000, max_ua / 1000);
++		p->refused = true;
++		mutex_unlock(&sv->lock);
++		return NULL;
++	}
++	p->apdo_min_uv = min_uv;
++	p->apdo_max_uv = max_uv;
++	p->apdo_max_ua = max_ua;
++	p->cap_uv = sc8547_direct_pps_cap_uv(max_uv);
++	mutex_unlock(&sv->lock);
++	return &svooc_pps_ops;
++}
++
++/* No link to take: the firmware holds the contract. The session's slate is wiped. */
++static int svooc_pps_setup(struct sc8547_svooc *sv)
++{
++	struct svooc_pps *p = sv->pps;
++
++	mutex_lock(&sv->lock);
++	p->req_uv = 0;
++	p->req_ua = SVOOC_PPS_ENTRY_UA;
++	p->sent_uv = 0;
++	p->sent_ua = 0;
++	/* Until the first request, the bus is the fixed contract's. */
++	p->prev_uv = SC8547_DIRECT_PPS_QUIET_MAX_UV;
++	p->sent_at = jiffies;
++	p->alive_at = jiffies;
++	p->writing = false;
++	p->result = 0;
++	p->rewrites = 0;
++	p->steps = 0;
++	p->overshoots = 0;
++	p->cap_warned = false;
++	p->landed_uv = 0;
++	p->usb_online = SVOOC_PPS_FIXED_ONLINE;
++	p->usb_at = jiffies;
++	p->not_held = 0;
++	p->usb_offline = false;
++	p->regs = (struct sc8547_status){};
++	p->read_regs = false;
++	p->lifted = false;
++	p->suspend = false;
++	p->suspended = false;
++	p->entering = false;
++	p->entry_failed = false;
++	p->exit_round = 0;
++	p->exit_busy = false;
++	p->held = false;
++	p->again_said = false;
++	p->held_said = false;
++	p->stuck_said = false;
++	p->counted = false;
++	mutex_unlock(&sv->lock);
++	return 0;
++}
++
++/*
++ * Under the lock, with the session initialised: straight to the buck
++ * handoff, since the firmware already knows the source, and the slow
++ * worker takes it from there. The handoff's 400 ms run from the firmware's
++ * acknowledgment of the suspension, which the worker records.
++ */
++static int svooc_pps_start(struct sc8547_svooc *sv)
++{
++	struct svooc_pps *p = sv->pps;
++
++	p->bat_at = jiffies;
++	sv->state = SVOOC_SUSPEND;
++	sv->quiet = 0;
++	sv->buck_off = true;
++	p->suspend = true;
++	mod_delayed_work(system_highpri_wq, &p->work, 0);
++	return 0;
++}
++
++/*
++ * Under the lock: the lift has landed. The pump's view of the bus goes on
++ * record now, the target becomes the sweep's floor, and the pump's status
++ * registers are read by the slow worker, off the tick.
++ */
++static void svooc_pps_lifted(struct sc8547_svooc *sv, int target_uv, unsigned long now)
++{
++	struct svooc_pps *p = sv->pps;
++	const struct sc8547_sample *m = &sv->sample[0];
++
++	dev_info(sv->dev,
++		 "PD PPS lifted: request %d mV for %d mV in %u steps, pump vbus %d vac %d vbat %d uV ibus %d uA\n",
++		 p->sent_uv / 1000, target_uv / 1000, p->steps, m->vbus_uv, m->vac_uv,
++		 m->vbat_uv, m->ibus_ua);
++	sv->state = SVOOC_PPS_HOLD;
++	p->landed_uv = target_uv;
++	p->hold_since = now;
++	p->sweep_at = now;
++	p->read_regs = true;
++	mod_delayed_work(system_highpri_wq, &p->work, 0);
++}
++
++/* Under the lock: a new voltage for the slow worker to ask for, at once. */
++static void svooc_pps_ask(struct sc8547_svooc *sv, int uv)
++{
++	sv->pps->req_uv = uv;
++	mod_delayed_work(system_highpri_wq, &sv->pps->work, 0);
++}
++
++/*
++ * The session's own checks, every 50 ms on the latest pump samples and the
++ * slow worker's latest readings. Before the contract: the handoff's
++ * deadline. Under a contract: the data must be fresh, the bus must stay
++ * within 200 mV of what was asked and must not move on its own or fall
++ * below what a pump could run from, and neither pump may switch; the lift
++ * steps the request toward twice the battery voltage plus the margin, and
++ * the hold keeps it there for the bench's time, sweeping it when asked.
++ */
++static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
++{
++	struct svooc_pps *p = sv->pps;
++	const struct sc8547_sample *m = &sv->sample[0];
++	int ceiling, target, step, req, ret;
++	bool settled, switching, lost;
++
++	if (sv->state == SVOOC_SUSPEND) {
++		/* The three quiet samples have 400 ms from the acknowledged suspension. */
++		if (p->suspended && !p->entering && sv->quiet < 3 &&
++		    time_after(now, sv->ack_deadline))
++			return -ETIMEDOUT;
++		return 0;
++	}
++
++	if (sc8547_direct_pps_stale(jiffies_to_msecs(now - p->bat_at),
++				    p->writing ? (int)jiffies_to_msecs(now - p->write_at) : -1))
++		return -ESTALE;
++	/* Whatever was asked for, the pump's input must stay under 10.2 V on both pins. */
++	if (!sc8547_direct_pps_measured_ok(m->vac_uv, m->vbus_uv)) {
++		dev_warn(sv->dev, "PD PPS pump input above %d mV: vac %d vbus %d uV\n",
++			 SC8547_DIRECT_PPS_MEASURED_MAX_UV / 1000, m->vac_uv, m->vbus_uv);
++		return -EPROTO;
++	}
++	/*
++	 * VBUS may run 200 mV above what has been asked of the source: the
++	 * acknowledged request, the one on its way to the firmware, and for a
++	 * second after a change the one before it. Neither pump switches
++	 * before its enable.
++	 */
++	settled = time_after_eq(now, p->sent_at + msecs_to_jiffies(SVOOC_PPS_SETTLE_MS));
++	ceiling = sc8547_direct_pps_ceiling_uv(p->sent_uv, p->req_uv, p->writing, p->prev_uv,
++					       settled);
++	switching = m->switching || (sv->second && sv->sample[1].switching);
++	ret = sc8547_direct_pregrant_ok(switching, m->vbus_uv,
++					sc8547_direct_pps_pregrant_max_uv(ceiling));
++	if (ret) {
++		if (switching)
++			dev_warn(sv->dev, "PD PPS %s pump switching before its enable\n",
++				 m->switching ? "main" : "second");
++		else
++			dev_warn(sv->dev, "PD PPS bus %d uV above the %d mV ceiling (sent %d, writing %d, before %d mV)\n",
++				 m->vbus_uv, sc8547_direct_pps_pregrant_max_uv(ceiling) / 1000,
++				 p->sent_uv / 1000, p->writing ? p->req_uv / 1000 : 0,
++				 settled ? 0 : p->prev_uv / 1000);
++		return ret;
++	}
++	/*
++	 * The supply read offline twice and the bus is below what a pump could
++	 * run from: an unplug. The lift starts below that by design, so there
++	 * the two readings decide on their own.
++	 */
++	if (p->usb_offline &&
++	    m->vbus_uv < 2 * sv->bat.uv - SC8547_DIRECT_PPS_LOST_MARGIN_UV)
++		return -ENOTCONN;
++	/* Below twice the battery voltage is where the lift starts from. */
++	lost = sv->state == SVOOC_PPS_HOLD ? sc8547_direct_pps_lost(m->vbus_uv, sv->bat.uv) :
++	       m->vbus_uv < SC8547_DIRECT_PPS_LOST_UV;
++	if (lost)
++		return -ENOLINK;
++	if (sv->state == SVOOC_PPS_LIFT &&
++	    sc8547_direct_pps_lift_failed(p->overshoots, jiffies_to_msecs(now - p->lift_since)))
++		return -ETIMEDOUT;
++	if (sv->state == SVOOC_PPS_HOLD &&
++	    time_after_eq(now, p->hold_since + msecs_to_jiffies(p->hold_ms)))
++		return 1;
++
++	if (time_before(now, p->poll_at + msecs_to_jiffies(SVOOC_PPS_POLL_MS)))
++		return 0;
++	/* Two polls under one settled request must see the same bus. */
++	if (!p->writing && p->req_uv == p->sent_uv &&
++	    time_after_eq(p->poll_at, p->sent_at + msecs_to_jiffies(SVOOC_PPS_SETTLE_MS)) &&
++	    sc8547_direct_pps_moved(p->poll_vbus_uv, m->vbus_uv)) {
++		dev_warn(sv->dev, "PD PPS bus moved from %d to %d uV under a %d mV request\n",
++			 p->poll_vbus_uv, m->vbus_uv, p->sent_uv / 1000);
++		return -EPROTO;
++	}
++	p->poll_at = now;
++	p->poll_vbus_uv = m->vbus_uv;
++	if (p->writing || p->req_uv != p->sent_uv)
++		return 0;
++	/* A bus still on its way to the request is not stepped from. */
++	if (!settled &&
++	    abs(m->vbus_uv - p->sent_uv) > SC8547_DIRECT_PPS_PREGRANT_MARGIN_UV)
++		return 0;
++
++	if (sv->state == SVOOC_PPS_LIFT) {
++		target = sc8547_direct_pps_lift_target_uv(sv->bat.uv, p->delta_uv);
++		step = sc8547_direct_pps_lift_step(m->vbus_uv, target);
++		if (!step) {
++			svooc_pps_lifted(sv, target, now);
++			return 0;
++		}
++		if (step < 0)
++			p->overshoots++;
++		req = sc8547_direct_pps_lift_request_uv(p->sent_uv, step, p->apdo_min_uv,
++							p->cap_uv);
++		if (req != p->sent_uv) {
++			svooc_pps_ask(sv, req);
++		} else if (step > 0 && p->steps && !p->cap_warned) {
++			dev_warn(sv->dev, "PD PPS lift capped at %d mV below the %d mV target\n",
++				 p->sent_uv / 1000, target / 1000);
++			p->cap_warned = true;
++		}
++		return 0;
++	}
++	/*
++	 * The hold: the bench may sweep the request, never below where the
++	 * lift landed and never past the cap, which binds last.
++	 */
++	if (p->sweep_uv && time_after_eq(now, p->sweep_at + msecs_to_jiffies(SVOOC_PPS_SWEEP_MS))) {
++		target = sc8547_direct_pps_sweep_target_uv(p->sweep_uv, p->landed_uv, p->cap_uv);
++		req = sc8547_direct_pps_sweep_uv(p->sent_uv, target);
++		if (req != p->sent_uv) {
++			dev_info(sv->dev, "PD PPS sweep: %d mV toward %d mV (%d mV asked)\n",
++				 req / 1000, target / 1000, p->sweep_uv / 1000);
++			p->sweep_at = now;
++			p->hold_since = now;
++			svooc_pps_ask(sv, req);
++		}
++	}
++	return 0;
++}
++
++/* The current law is a later step; under a hold nothing asks for one. */
++static bool svooc_pps_busy(struct sc8547_svooc *sv)
++{
++	return sv->pps->writing || sv->pps->req_uv != sv->pps->sent_uv;
++}
++
++static int svooc_pps_change(struct sc8547_svooc *sv, int ua)
++{
++	sv->pps->req_ua = ua;
++	return 0;
++}
++
++/*
++ * The slow worker: the buck handoff, the entry into the contract, the
++ * battery and supply readings, the pump's status registers at the landing
++ * and every request write, each with the lock dropped. It runs every 100 ms
++ * during the handoff and every 500 ms under a contract, and leaves when the
++ * session does. A request write goes first, and its result is recorded
++ * before the readings begin, so that what the staleness rule measures is
++ * the write alone. The run re-arms itself only when the tick has not
++ * already asked for a run at once.
++ */
++static void svooc_pps_work(struct work_struct *work)
++{
++	struct svooc_pps *p = container_of(work, struct svooc_pps, work.work);
++	struct sc8547_svooc *sv = p->sv;
++	struct sc8547_direct_battery bat;
++	struct sc8547_status regs;
++	enum svooc_state state;
++	bool suspend = false, read_bat = false, read_usb = false, write = false;
++	bool read_regs = false, regs_read = false, enter = false;
++	int online = 0, usb_uv = 0, usb_ua = 0, req_uv = 0, min_uv, max_uv, max_ua;
++	unsigned int delay = SVOOC_PPS_BAT_MS;
++	int ret = 0, entry;
++
++	mutex_lock(&sv->lock);
++	if (!svooc_pps_session(sv))
++		goto unlock;
++	state = sv->state;
++	if (state == SVOOC_SUSPEND) {
++		suspend = p->suspend;
++		p->suspend = false;
++		read_usb = !p->entering;
++		delay = SVOOC_PPS_QUIET_MS;
++	} else {
++		read_bat = true;
++		read_usb = time_after_eq(jiffies, p->usb_at + msecs_to_jiffies(SVOOC_PPS_USB_MS));
++		read_regs = p->read_regs;
++		p->read_regs = false;
++		if (!p->writing && (p->req_uv != p->sent_uv ||
++				    time_after_eq(jiffies, p->alive_at +
++						  msecs_to_jiffies(SVOOC_PPS_KEEPALIVE_MS)))) {
++			write = true;
++			req_uv = p->req_uv;
++			p->writing = true;
++			p->write_at = jiffies;
++		}
++	}
++	mutex_unlock(&sv->lock);
++
++	if (write) {
++		ret = svooc_pps_request(sv, req_uv);
++		mutex_lock(&sv->lock);
++		p->writing = false;
++		p->result = ret;
++		if (!ret) {
++			if (req_uv != p->sent_uv) {
++				p->prev_uv = p->sent_uv;
++				p->sent_uv = req_uv;
++				p->sent_at = jiffies;
++				p->steps++;
++			} else {
++				p->rewrites++;
++			}
++			p->alive_at = jiffies;
++		}
++		if (!svooc_pps_session(sv))
++			goto unlock;
++		/* -EOPNOTSUPP: the supply no longer holds a contract to move. */
++		if (ret)
++			goto stop;
++		mutex_unlock(&sv->lock);
++	}
++
++	if (suspend)
++		ret = svooc_set_input(sv, true);
++	if (!ret && read_usb)
++		ret = svooc_pps_read_usb(sv, &online, &usb_uv, &usb_ua);
++	if (!ret && read_bat)
++		ret = svooc_read_battery(sv, &bat);
++	if (!ret && read_regs) {
++		/* Through the pump driver's fault latch; after a fault the bytes still come. */
++		ret = sc8547_read_status(sv->main, &regs);
++		regs_read = !ret || ret == -EIO;
++	}
++
++	mutex_lock(&sv->lock);
++	if (!svooc_pps_session(sv))
++		goto unlock;
++	if (regs_read) {
++		p->regs = regs;
++		p->lifted = true;
++		dev_info(sv->dev, "PD PPS pump at the lift: status %02x protection %02x mode %02x ocp %02x, vbus %d uV\n",
++			 regs.status, regs.protection, regs.mode, regs.ibus_ocp,
++			 sv->sample[0].vbus_uv);
++	}
++	if (ret)
++		goto stop;
++	if (suspend) {
++		p->suspended = true;
++		sv->ack_deadline = jiffies + msecs_to_jiffies(SVOOC_BUCK_MS);
++	}
++	if (read_bat) {
++		sv->bat = bat;
++		p->bat_at = jiffies;
++	}
++	if (read_usb) {
++		p->usb_online = online;
++		p->usb_uv = usb_uv;
++		p->usb_ua = usb_ua;
++		p->usb_at = jiffies;
++		if (state == SVOOC_SUSPEND) {
++			if (svooc_quiet_sample(sv, usb_ua, usb_uv)) {
++				enter = true;
++				p->entering = true;
++			}
++		} else if (online != SVOOC_PPS_STEERED_ONLINE) {
++			/*
++			 * Not the firmware's word for a held contract: re-read
++			 * 100 ms later before anything is made of it. Twice a
++			 * fixed contract is the firmware's word for a lost one,
++			 * after a hard reset or a plug-out; twice offline is for
++			 * the tick, which stops the session once the bus is gone
++			 * from under the pumps too.
++			 */
++			if (++p->not_held > 1) {
++				if (online) {
++					dev_warn(sv->dev, "PD PPS contract gone: the supply reports online %d\n",
++						 online);
++					ret = -ENOLINK;
++					goto stop;
++				}
++				if (!p->usb_offline)
++					dev_warn(sv->dev, "PD PPS supply offline twice; waiting for the bus\n");
++				p->usb_offline = true;
++			}
++			p->usb_at = jiffies - msecs_to_jiffies(SVOOC_PPS_USB_MS);
++			delay = SVOOC_PPS_QUIET_MS;
++		} else {
++			p->not_held = 0;
++			p->usb_offline = false;
++		}
++	}
++	mutex_unlock(&sv->lock);
++
++	if (enter) {
++		/*
++		 * The entry, then the object again, which must be the one gated
++		 * on, and the battery, fresh for the lift's first tick.
++		 */
++		entry = svooc_pps_set_online(sv, SVOOC_PPS_STEERED_ONLINE);
++		ret = entry;
++		if (!ret)
++			ret = svooc_pps_read_apdo(sv, &min_uv, &max_uv, &max_ua);
++		if (!ret)
++			ret = svooc_read_battery(sv, &bat);
++		mutex_lock(&sv->lock);
++		p->entering = false;
++		p->result = entry;
++		/*
++		 * A refusal of the entry is the source's, kept. The service down
++		 * is not, and nor is -EBUSY: the supply has no input vote from
++		 * this host any more, which something else took, not the source.
++		 */
++		if (entry && entry != -EAGAIN && entry != -ENODEV && entry != -EBUSY)
++			p->entry_failed = true;
++		if (!svooc_pps_session(sv))
++			goto unlock;
++		if (ret)
++			goto stop;
++		if (min_uv != p->apdo_min_uv || max_uv != p->apdo_max_uv ||
++		    max_ua != p->apdo_max_ua) {
++			dev_warn(sv->dev, "PD PPS object changed at entry: %d-%d mV %d mA was %d-%d mV %d mA\n",
++				 min_uv / 1000, max_uv / 1000, max_ua / 1000,
++				 p->apdo_min_uv / 1000, p->apdo_max_uv / 1000,
++				 p->apdo_max_ua / 1000);
++			p->refused = true;
++			ret = -EPROTO;
++			goto stop;
++		}
++		sv->bat = bat;
++		p->bat_at = jiffies;
++		p->req_uv = SVOOC_PPS_ENTRY_UV;
++		p->sent_uv = SVOOC_PPS_ENTRY_UV;
++		p->sent_ua = SVOOC_PPS_ENTRY_UA;
++		p->req_ua = SVOOC_PPS_ENTRY_UA;
++		p->sent_at = jiffies;
++		p->alive_at = jiffies;
++		p->lift_since = jiffies;
++		p->poll_at = jiffies;
++		p->poll_vbus_uv = sv->sample[0].vbus_uv;
++		p->overshoots = 0;
++		sv->state = SVOOC_PPS_LIFT;
++		dev_info(sv->dev, "PD PPS contract at %d mV %d mA of %d-%d mV %d mA, lifting to %d mV\n",
++			 SVOOC_PPS_ENTRY_UV / 1000, SVOOC_PPS_ENTRY_UA / 1000,
++			 p->apdo_min_uv / 1000, p->apdo_max_uv / 1000, p->apdo_max_ua / 1000,
++			 sc8547_direct_pps_lift_target_uv(sv->bat.uv, p->delta_uv) / 1000);
++		mutex_unlock(&sv->lock);
++		power_supply_changed(sv->psy);
++	}
++	/* A run the tick asked for meanwhile is pending at once and is left alone. */
++	queue_delayed_work(system_highpri_wq, &p->work, msecs_to_jiffies(delay));
++	return;
++stop:
++	svooc_stop_locked(sv, ret);
++unlock:
++	mutex_unlock(&sv->lock);
++}
++
++/*
++ * Under the lock, once per session: what this attempt leaves behind. A
++ * contract lost, moved, refused or timed out counts, and so does an entry
++ * the supply answered -EBUSY to (the host's input vote was gone) and
++ * -EOPNOTSUPP from a request write (the supply saying the contract is gone).
++ * The refusal is retained at once for -EREMOTEIO from a write, which the
++ * last result is, and for a refused entry.
++ */
++static void svooc_pps_account(struct sc8547_svooc *sv)
++{
++	struct svooc_pps *p = sv->pps;
++
++	if (p->counted)
++		return;
++	p->counted = true;
++	if (sc8547_direct_pps_attempt_counts(sv->error))
++		p->attempts++;
++	if (p->result == -EREMOTEIO || p->entry_failed)
++		p->refused = true;
++	if (sc8547_direct_pps_attempts_refused(p->attempts) && !p->refused) {
++		dev_warn(sv->dev, "PD PPS refused after %u attempts on this attach\n",
++			 p->attempts);
++		p->refused = true;
++	}
++}
++
++/* Both pumps verified off once more, through the pump driver's own stop. */
++static bool svooc_pps_pumps_off(struct sc8547_svooc *sv)
++{
++	bool off = !sc8547_disable(sv->main);
++
++	if (sv->second && sc8547_disable(sv->second))
++		off = false;
++	if (!off) {
++		mutex_lock(&sv->lock);
++		sv->pump_stuck = true;
++		mutex_unlock(&sv->lock);
++	}
++	return off;
++}
++
++/* When the exit is to be called again; at shutdown there is no again. */
++static int svooc_pps_later(struct sc8547_svooc *sv, unsigned int ms)
++{
++	return sv->stopping ? 0 : ms;
++}
++
++/*
++ * A transient of the exit: the service down or the supply unreadable. Said
++ * once per session at err; the input is not on record as held, the round is
++ * not advanced, and the exit comes back in a second.
++ */
++static __printf(2, 3) int svooc_pps_again(struct sc8547_svooc *sv, const char *fmt, ...)
++{
++	struct svooc_pps *p = sv->pps;
++	struct va_format vaf;
++	va_list args;
++	bool first;
++
++	mutex_lock(&sv->lock);
++	first = !p->again_said;
++	p->again_said = true;
++	mutex_unlock(&sv->lock);
++	if (first) {
++		va_start(args, fmt);
++		vaf.fmt = fmt;
++		vaf.va = &args;
++		dev_err(sv->dev, "PD PPS exit: %pV; trying again\n", &vaf);
++		va_end(args);
++	}
++	return svooc_pps_later(sv, SVOOC_PPS_AGAIN_MS);
++}
++
++/*
++ * The input stays suspended: on record in @held, said once per session at
++ * err; a pump that cannot be verified off at crit, once per session on its
++ * own, whatever else has been said.
++ */
++static __printf(3, 4) void svooc_pps_hold(struct sc8547_svooc *sv, bool stuck,
++					  const char *fmt, ...)
++{
++	struct svooc_pps *p = sv->pps;
++	struct va_format vaf;
++	va_list args;
++	bool first;
++
++	mutex_lock(&sv->lock);
++	p->held = true;
++	if (stuck) {
++		first = !p->stuck_said;
++		p->stuck_said = true;
++	} else {
++		first = !p->held_said;
++		p->held_said = true;
++	}
++	mutex_unlock(&sv->lock);
++	if (!first)
++		return;
++	va_start(args, fmt);
++	vaf.fmt = fmt;
++	vaf.va = &args;
++	if (stuck)
++		dev_crit(sv->dev, "PD PPS exit: %pV; the input stays suspended\n", &vaf);
++	else
++		dev_err(sv->dev, "PD PPS exit: %pV; the input stays suspended\n", &vaf);
++	va_end(args);
++}
++
++/*
++ * The exit, from the session worker in STOPPING, with the pumps off: ask
++ * the firmware for the fixed 5 V object, watch VBUS fall for up to 3 s, ask
++ * once more and wait 3 s more if it does not, and give the input back only
++ * once the supply reports a fixed contract or none, VBUS is at or below
++ * 9.2 V and neither pump switches. Otherwise the input stays suspended, 5 V
++ * is asked for every 5 s and the session waits for the source to go or
++ * reset. A pump that cannot be verified off gets the 5 V request first and
++ * the input is never given back: at 5 V a 2:1 pump whose output is the
++ * battery cannot run. At shutdown everything runs once, without waiting.
++ */
++static int svooc_pps_release(struct sc8547_svooc *sv)
++{
++	struct svooc_pps *p = sv->pps;
++	unsigned long exit_at;
++	unsigned int round;
++	bool stuck, due, busy_once = false;
++	int online = 0, vbus = 0, ret = 0;
++
++	mutex_lock(&sv->lock);
++	svooc_pps_account(sv);
++	stuck = sv->pump_stuck;
++	round = p->exit_round;
++	exit_at = p->exit_at;
++	mutex_unlock(&sv->lock);
++
++	if (!round && !stuck)
++		stuck = !svooc_pps_pumps_off(sv);
++	if (stuck)
++		svooc_pps_hold(sv, true, "a pump cannot be verified off, unplug the adapter");
++	/* Round 0 at once, round 1 after 3 s, later rounds every 5 s; at shutdown regardless. */
++	due = sv->stopping || !round ||
++	      (round == 1 &&
++	       time_after_eq(jiffies, exit_at + msecs_to_jiffies(SVOOC_PPS_EXIT_MS))) ||
++	      (round > 1 &&
++	       time_after_eq(jiffies, exit_at + msecs_to_jiffies(SVOOC_PPS_REREQUEST_MS)));
++	if (due) {
++		ret = svooc_pps_set_online(sv, SVOOC_PPS_FIXED_ONLINE);
++		mutex_lock(&sv->lock);
++		p->result = ret;
++		if (ret == -EAGAIN || ret == -ENODEV) {
++			mutex_unlock(&sv->lock);
++			return svooc_pps_again(sv, "the supply is not answering (%d)", ret);
++		}
++		if (ret)
++			dev_err(sv->dev, "PD PPS exit: the 5 V request failed: %d\n", ret);
++		round++;
++		exit_at = jiffies;
++		p->exit_round = round;
++		p->exit_at = exit_at;
++		mutex_unlock(&sv->lock);
++	}
++	if (stuck)
++		return svooc_pps_later(sv, SVOOC_PPS_REREQUEST_MS);
++
++	ret = svooc_get(sv->usb, POWER_SUPPLY_PROP_ONLINE, &online);
++	if (!ret)
++		ret = svooc_get(sv->usb, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbus);
++	if (ret)
++		return svooc_pps_again(sv, "cannot read the supply (%d)", ret);
++	/* The first two rounds wait for the bus to land at 5 V. */
++	if (round <= SVOOC_PPS_EXIT_ROUNDS && vbus > sv->ops->restore_max_uv && !sv->stopping &&
++	    (round < SVOOC_PPS_EXIT_ROUNDS ||
++	     time_before(jiffies, exit_at + msecs_to_jiffies(SVOOC_PPS_EXIT_MS))))
++		return 100;
++	/* Verified off once more at the moment of the release. */
++	if (!svooc_pps_pumps_off(sv)) {
++		svooc_pps_hold(sv, true, "a pump cannot be verified off, unplug the adapter");
++		return svooc_pps_later(sv, SVOOC_PPS_REREQUEST_MS);
++	}
++	if (!sc8547_direct_pps_release_ok(online, vbus)) {
++		svooc_pps_hold(sv, false, "no fixed contract (online %d at %d mV)", online,
++			       vbus / 1000);
++		return svooc_pps_later(sv, SVOOC_PPS_REREQUEST_MS);
++	}
++	ret = svooc_set_input(sv, false);
++	mutex_lock(&sv->lock);
++	p->result = ret;
++	if (ret == -EBUSY && !online) {
++		/*
++		 * The supply's own 5 V exit failed against a source that was
++		 * already gone; its plug-out path drops the contract, and the
++		 * next round goes through. Said at err only the second time.
++		 */
++		busy_once = !p->exit_busy;
++		p->exit_busy = true;
++	}
++	if (!ret)
++		p->held = false;
++	mutex_unlock(&sv->lock);
++	if (busy_once && !sv->stopping) {
++		dev_info(sv->dev, "PD PPS exit: the supply has not dropped the contract of the gone source yet (%d)\n",
++			 ret);
++		return SVOOC_PPS_REREQUEST_MS;
++	}
++	if (ret == -EAGAIN || ret == -ENODEV)
++		return svooc_pps_again(sv, "the supply is not answering the release (%d)", ret);
++	if (ret) {
++		svooc_pps_hold(sv, false, "the supply refused to release the input (%d)", ret);
++		return svooc_pps_later(sv, SVOOC_PPS_REREQUEST_MS);
++	}
++	dev_info(sv->dev, "PD PPS exit: input released with the supply online %d at %d mV\n",
++		 online, vbus / 1000);
++	return 0;
++}
++
++/* Once, after 10 s, when the lift ran out of time; never after a refusal. */
++static bool svooc_pps_retry(struct sc8547_svooc *sv)
++{
++	struct svooc_pps *p = sv->pps;
++
++	return sv->error == -ETIMEDOUT && sv->stopped_in == SVOOC_PPS_LIFT &&
++	       sv->retries < SVOOC_PPS_RETRIES && !p->refused &&
++	       !sc8547_direct_pps_attempts_refused(p->attempts);
++}
++
++/* The buck may be seen idle anywhere from 4.5 V to the 9.5 V cap. */
++static const struct svooc_adapter_ops svooc_pps_ops = {
++	.name = "PD PPS",
++	.quiet_min_uv = SC8547_DIRECT_PPS_QUIET_MIN_UV,
++	.quiet_max_uv = SC8547_DIRECT_PPS_QUIET_MAX_UV,
++	.restore_max_uv = SC8547_DIRECT_PPS_EXIT_UV,
++	.pregrant_max_uv = SC8547_DIRECT_RAIL_UV,
++	.slow = true,
++	.setup = svooc_pps_setup,
++	.start = svooc_pps_start,
++	.tick = svooc_pps_tick,
++	.busy = svooc_pps_busy,
++	.change = svooc_pps_change,
++	.release = svooc_pps_release,
++	.retry = svooc_pps_retry,
++};
++
++static ssize_t svooc_pps_protocols_read(struct file *file, char __user *buf, size_t count,
++					loff_t *ppos)
++{
++	struct sc8547_svooc *sv = file->private_data;
++	unsigned int mask = READ_ONCE(sv->protocols);
++	char text[16];
++	int len;
++
++	len = scnprintf(text, sizeof(text), "%s%s%s\n",
++			mask & SVOOC_PROTOCOL_VOOC ? "vooc" : "",
++			mask == (SVOOC_PROTOCOL_VOOC | SVOOC_PROTOCOL_PPS) ? "," : "",
++			mask & SVOOC_PROTOCOL_PPS ? "pps" : "");
++	return simple_read_from_buffer(buf, count, ppos, text, len);
++}
++
++static ssize_t svooc_pps_protocols_write(struct file *file, const char __user *buf,
++					 size_t count, loff_t *ppos)
++{
++	struct sc8547_svooc *sv = file->private_data;
++	char text[32], *s, *token;
++	unsigned int mask = 0;
++
++	if (count >= sizeof(text))
++		return -EINVAL;
++	if (copy_from_user(text, buf, count))
++		return -EFAULT;
++	text[count] = '\0';
++	s = text;
++	while ((token = strsep(&s, ",\n ")) != NULL) {
++		if (!*token)
++			continue;
++		if (!strcmp(token, "vooc"))
++			mask |= SVOOC_PROTOCOL_VOOC;
++		else if (!strcmp(token, "pps"))
++			mask |= SVOOC_PROTOCOL_PPS;
++		else
++			return -EINVAL;
++	}
++	WRITE_ONCE(sv->protocols, mask);
++	return count;
++}
++
++static const struct file_operations svooc_pps_protocols_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = svooc_pps_protocols_read,
++	.write = svooc_pps_protocols_write,
++	.llseek = default_llseek,
++};
++
++static int svooc_pps_delta_get(void *data, u64 *val)
++{
++	struct sc8547_svooc *sv = data;
++
++	mutex_lock(&sv->lock);
++	*val = sv->pps->delta_uv;
++	mutex_unlock(&sv->lock);
++	return 0;
++}
++
++/* The lift's margin: the VOOC window's 150 mV, or the factory driver's 450 mV. */
++static int svooc_pps_delta_set(void *data, u64 val)
++{
++	struct sc8547_svooc *sv = data;
++
++	if (val != SVOOC_PPS_DELTA_UV && val != SVOOC_PPS_DELTA_ALT_UV)
++		return -EINVAL;
++	mutex_lock(&sv->lock);
++	sv->pps->delta_uv = val;
++	mutex_unlock(&sv->lock);
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(svooc_pps_delta_fops, svooc_pps_delta_get, svooc_pps_delta_set,
++			 "%llu\n");
++
++static int svooc_pps_hold_get(void *data, u64 *val)
++{
++	struct sc8547_svooc *sv = data;
++
++	mutex_lock(&sv->lock);
++	*val = sv->pps->hold_ms;
++	mutex_unlock(&sv->lock);
++	return 0;
++}
++
++static int svooc_pps_hold_set(void *data, u64 val)
++{
++	struct sc8547_svooc *sv = data;
++
++	if (val > SVOOC_PPS_HOLD_MAX_MS)
++		return -EINVAL;
++	mutex_lock(&sv->lock);
++	sv->pps->hold_ms = val;
++	mutex_unlock(&sv->lock);
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(svooc_pps_hold_fops, svooc_pps_hold_get, svooc_pps_hold_set,
++			 "%llu\n");
++
++static int svooc_pps_sweep_get(void *data, u64 *val)
++{
++	struct sc8547_svooc *sv = data;
++
++	mutex_lock(&sv->lock);
++	*val = sv->pps->sweep_uv;
++	mutex_unlock(&sv->lock);
++	return 0;
++}
++
++/*
++ * Never above the cap: the lower of the last known object's maximum and
++ * 9.5 V (9.5 V before any session has read one), and bounded by the cap
++ * again when used.
++ */
++static int svooc_pps_sweep_set(void *data, u64 val)
++{
++	struct sc8547_svooc *sv = data;
++	int cap;
++
++	mutex_lock(&sv->lock);
++	cap = sv->pps->apdo_max_uv ? sv->pps->cap_uv : SC8547_DIRECT_PPS_CAP_UV;
++	if (val > cap) {
++		mutex_unlock(&sv->lock);
++		return -EINVAL;
++	}
++	sv->pps->sweep_uv = val;
++	mutex_unlock(&sv->lock);
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(svooc_pps_sweep_fops, svooc_pps_sweep_get, svooc_pps_sweep_set,
++			 "%llu\n");
++
++int svooc_pps_init(struct sc8547_svooc *sv)
++{
++	struct svooc_pps *p;
++
++	p = devm_kzalloc(sv->dev, sizeof(*p), GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++	p->sv = sv;
++	INIT_DELAYED_WORK(&p->work, svooc_pps_work);
++	p->delta_uv = SVOOC_PPS_DELTA_UV;
++	p->hold_ms = SVOOC_PPS_HOLD_MS;
++	sv->pps = p;
++	return 0;
++}
++
++void svooc_pps_cancel(struct sc8547_svooc *sv)
++{
++	cancel_delayed_work_sync(&sv->pps->work);
++}
++
++void svooc_pps_debugfs(struct sc8547_svooc *sv)
++{
++	debugfs_create_file("protocols", 0644, sv->debugfs, sv, &svooc_pps_protocols_fops);
++	debugfs_create_file_unsafe("delta_lift_uv", 0644, sv->debugfs, sv,
++				   &svooc_pps_delta_fops);
++	debugfs_create_file_unsafe("hold_ms", 0644, sv->debugfs, sv, &svooc_pps_hold_fops);
++	debugfs_create_file_unsafe("sweep_uv", 0644, sv->debugfs, sv, &svooc_pps_sweep_fops);
++}
++
++/*
++ * Under the lock, for the debugfs status: only with pps in the mask or a PD
++ * PPS session on record for this attach (in flight, held or done, until the
++ * source goes), so that a SuperVOOC status reads as it always did.
++ */
++void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
++{
++	const struct svooc_pps *p = sv->pps;
++	const struct sc8547_sample *m = &sv->sample[0], *c = &sv->sample[1];
++	unsigned int mask = READ_ONCE(sv->protocols);
++	unsigned long now = jiffies;
++	bool on = svooc_pps_session(sv) ||
++		  (sv->ops == &svooc_pps_ops && sv->state == SVOOC_STOPPING);
++
++	if (!(mask & SVOOC_PROTOCOL_PPS) &&
++	    !(sv->ops == &svooc_pps_ops && sv->state != SVOOC_IDLE))
++		return;
++	seq_printf(s, "pps protocols %s%s%s attempts %u refused %d retries %u\n",
++		   mask & SVOOC_PROTOCOL_VOOC ? "vooc" : "",
++		   mask == (SVOOC_PROTOCOL_VOOC | SVOOC_PROTOCOL_PPS) ? "," : "",
++		   mask & SVOOC_PROTOCOL_PPS ? "pps" : "", p->attempts, p->refused,
++		   sv->retries);
++	seq_printf(s, "pps apdo %d-%d uV %d uA cap %d uV delta %d uV hold %u ms sweep %d uV\n",
++		   p->apdo_min_uv, p->apdo_max_uv, p->apdo_max_ua, p->cap_uv, p->delta_uv,
++		   p->hold_ms, p->sweep_uv);
++	seq_printf(s, "pps request %d uV %d uA sent %d uV %d uA result %d rewrites %u steps %u overshoots %u\n",
++		   p->req_uv, p->req_ua, p->sent_uv, p->sent_ua, p->result, p->rewrites,
++		   p->steps, p->overshoots);
++	seq_printf(s, "pps measured main vbus %d vac %d ibus %d second vbus %d ibus %d request-measured %d uV\n",
++		   m->vbus_uv, m->vac_uv, m->ibus_ua, c->vbus_uv, c->ibus_ua,
++		   p->sent_uv - m->vbus_uv);
++	seq_printf(s, "pps usb online %d vbus %d uV ibus %d uA age %u ms battery age %u ms write %s %u ms\n",
++		   p->usb_online, p->usb_uv, p->usb_ua,
++		   on ? jiffies_to_msecs(now - p->usb_at) : 0,
++		   on ? jiffies_to_msecs(now - p->bat_at) : 0,
++		   p->writing ? "outstanding" : "idle",
++		   p->writing ? jiffies_to_msecs(now - p->write_at) : 0);
++	seq_printf(s, "pps lift %s status %02x protection %02x ocp %02x exit round %u held %d pump stuck %d\n",
++		   p->lifted ? "done" : "not done", p->regs.status, p->regs.protection,
++		   p->regs.ibus_ocp, p->exit_round, p->held, sv->pump_stuck);
++}
+diff --git a/drivers/power/supply/sc8547_svooc.h b/drivers/power/supply/sc8547_svooc.h
+new file mode 100644
+index 000000000000..600ddc2932da
+--- /dev/null
++++ b/drivers/power/supply/sc8547_svooc.h
+@@ -0,0 +1,250 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * The direct charging session shared by the SC8547D's adapter back-ends: the
++ * SuperVOOC exchange, in sc8547_svooc_core.c with the session itself, and
++ * the PD PPS back-end in sc8547_pps.c, linked in under
++ * CONFIG_CHARGER_SC8547_PPS and reached from the shared code only through
++ * the functions declared at the end, which are empty without it.
++ */
++#ifndef _SC8547_SVOOC_H
++#define _SC8547_SVOOC_H
++
++#include <linux/bits.h>
++#include <linux/mutex.h>
++#include <linux/notifier.h>
++#include <linux/power/oplus_svooc.h>
++#include <linux/power/sc8547.h>
++#include <linux/power_supply.h>
++#include <linux/types.h>
++#include <linux/workqueue.h>
++#include <linux/pm_qos.h>
++
++#include "sc8547_direct_policy.h"
++
++struct dentry;
++struct device;
++struct iio_channel;
++struct mux_state;
++struct regmap;
++struct seq_file;
++struct svooc_pps;
++
++/* The adapter protocols a session may be started with; a debugfs mask. */
++#define SVOOC_PROTOCOL_VOOC	BIT(0)
++#define SVOOC_PROTOCOL_PPS	BIT(1)
++
++/* The buck handoff's deadline and the deferral after a plug, for both back-ends. */
++#define SVOOC_BUCK_MS		400
++#define SVOOC_PLUG_MS		2000
++
++enum svooc_state {
++	SVOOC_IDLE,
++	SVOOC_IDENTIFY,		/* buck charging, answering identification */
++	SVOOC_SUSPEND,		/* identified, buck input being suspended */
++	SVOOC_PPS_LIFT,		/* PD PPS: the host raising VBUS, pumps off */
++	SVOOC_PPS_HOLD,		/* PD PPS: VBUS lifted and held, pumps off */
++	SVOOC_GRANTED,		/* adapter raising VBUS to twice the battery */
++	SVOOC_STARTING,		/* main pump enabled, first current pending */
++	SVOOC_RUNNING,
++	SVOOC_STOPPING,		/* hardware off, buck not yet restored */
++	SVOOC_DONE,		/* until a retry or the adapter is unplugged */
++};
++
++struct sc8547_svooc;
++
++/**
++ * struct svooc_adapter_ops - an adapter protocol behind the shared session
++ * @name: the protocol, for messages.
++ * @quiet_min_uv: the lowest VBUS at which the buck may be seen idle before the
++ *	pumps take over.
++ * @quiet_max_uv: the highest such VBUS.
++ * @restore_max_uv: the voltage the adapter is expected back at before the
++ *	input is given back; how @release waits for it is the back-end's.
++ * @pregrant_max_uv: VBUS may not exceed this before the adapter is granted.
++ * @slow: the back-end reads the supplies and writes its requests from a
++ *	worker of its own and makes the buck handoff there; the tick then
++ *	touches only the pumps and the thermistors.
++ * @stop_failed: the message when @stop fails.
++ * @restore_failed: the message when @restore fails.
++ * @setup: take the adapter's link, with the pumps prepared; a failure is
++ *	undone by @stop and @restore.
++ * @start: begin the exchange, under the lock, with the session initialised.
++ * @tick: the protocol's own checks on every tick, at @now; 1 ends the
++ *	session normally.
++ * @busy: a current change is still in flight; none is asked for meanwhile.
++ * @change: ask the adapter for a current; a negative return stops the
++ *	session.
++ * @stop: the link off; after the pumps once a session ran, before them when
++ *	@setup failed. NULL when there is no link.
++ * @restore: give the link back; NULL when there is none.
++ * @release: with the pumps off, give the input back when the adapter allows
++ *	it; returns 0 once done, or the milliseconds after which to ask again,
++ *	for as long as the back-end wants the input held.
++ * @retry: whether the failed session just finished may be tried again while
++ *	the adapter stays plugged in.
++ */
++struct svooc_adapter_ops {
++	const char *name;
++	int quiet_min_uv;
++	int quiet_max_uv;
++	int restore_max_uv;
++	int pregrant_max_uv;
++	bool slow;
++	const char *stop_failed;
++	const char *restore_failed;
++	int (*setup)(struct sc8547_svooc *sv);
++	int (*start)(struct sc8547_svooc *sv);
++	int (*tick)(struct sc8547_svooc *sv, unsigned long now);
++	bool (*busy)(struct sc8547_svooc *sv);
++	int (*change)(struct sc8547_svooc *sv, int ua);
++	int (*stop)(struct sc8547_svooc *sv);
++	int (*restore)(struct sc8547_svooc *sv);
++	int (*release)(struct sc8547_svooc *sv);
++	bool (*retry)(struct sc8547_svooc *sv);
++};
++
++struct sc8547_svooc {
++	struct device *dev;
++	struct sc8547 *main;
++	struct sc8547 *second;
++	struct regmap *regmap;
++	struct mux_state *dpdm;
++	struct iio_channel *therm[SC8547_DIRECT_THERMS];
++	struct power_supply *usb;
++	struct power_supply *battery;
++	struct power_supply *psy;
++	struct notifier_block notifier;
++	struct delayed_work work;
++	struct dentry *debugfs;
++	/* Serializes the session between the PHY interrupt and the worker. */
++	struct mutex lock;
++	/* The adapter protocol of the session, chosen when it starts. */
++	const struct svooc_adapter_ops *ops;
++	/* The protocols a session may start with, SVOOC_PROTOCOL_*. */
++	unsigned int protocols;
++	/* The PD PPS back-end's own state; NULL without CONFIG_CHARGER_SC8547_PPS. */
++	struct svooc_pps *pps;
++	struct oplus_svooc proto;
++	enum svooc_state state;
++	/* The state the session was in when it was stopped. */
++	enum svooc_state stopped_in;
++	enum power_supply_charge_type mode;
++	struct sc8547_sample sample[2];
++	struct sc8547_direct_battery bat;
++	int therm_mc[SC8547_DIRECT_THERMS];
++	unsigned long plugged_at;
++	unsigned long started;
++	unsigned long last_rx;
++	unsigned long enabled_at;
++	unsigned long second_at;
++	unsigned long ack_deadline;
++	unsigned long change_deadline;
++	unsigned long ramp_after;
++	unsigned long discharge_since;
++	unsigned long stopped_at;
++	/* The main pump's last sample, @sample[0]. */
++	unsigned long sampled_at;
++	unsigned int ticks;
++	unsigned int frames;
++	unsigned int irqs;
++	unsigned int ignored;
++	/* The slowest reply, from the interrupt thread to the TX write. */
++	unsigned int worst_us;
++	unsigned int quiet;
++	unsigned int disagree;
++	int limit_ua;
++	int taper_ua;
++	int target_ua;
++	int applied_ua;
++	int pending_ua;
++	int error;
++	/* The PHY's last RX byte and flags, for the stop message. */
++	u8 rx;
++	u8 flags;
++	bool phy_on;
++	bool route;
++	bool buck_off;
++	/* A pump could not be verified off; cleared once both prepare again. */
++	bool pump_stuck;
++	bool second_on;
++	bool dual;
++	bool change;
++	unsigned int skipped;
++	unsigned int retries;
++	bool stopping;
++	/* Deep CPU idle states held off while the adapter talks. */
++	struct pm_qos_request latency;
++	/* The adapter's power class, from its model, once it is granted. */
++	int class_w;
++	/* The cell's cold rows, with their hysteresis. */
++	enum sc8547_direct_cold cold;
++	/* Frames with no command in a row, and the command before them. */
++	unsigned int strays;
++	u8 last_command;
++	/* Current replies asked for again, ticks over the current, asked once. */
++	unsigned int reasks;
++	unsigned int over;
++	bool over_asked;
++	/* The second pump's failures to share, ticks it is not needed, given up. */
++	unsigned int second_fails;
++	unsigned int second_low;
++	bool second_held;
++	/* No session starts while the system is suspended; under the lock. */
++	bool asleep;
++};
++
++/* The session's helpers a back-end uses, in sc8547_svooc_core.c. */
++int svooc_get(struct power_supply *psy, enum power_supply_property prop, int *value);
++int svooc_set_input(struct sc8547_svooc *sv, bool suspend);
++int svooc_read_battery(struct sc8547_svooc *sv, struct sc8547_direct_battery *bat);
++bool svooc_quiet_sample(struct sc8547_svooc *sv, int usb_ua, int usb_uv);
++void svooc_stop_locked(struct sc8547_svooc *sv, int error);
++
++/*
++ * The PD PPS back-end, as the shared code reaches it: at probe and teardown,
++ * at the IDLE gate, where the attach's record is watched, and in the debugfs
++ * status. Without the option these are the whole of it.
++ */
++#ifdef CONFIG_CHARGER_SC8547_PPS
++int svooc_pps_init(struct sc8547_svooc *sv);
++void svooc_pps_cancel(struct sc8547_svooc *sv);
++void svooc_pps_debugfs(struct sc8547_svooc *sv);
++void svooc_pps_idle(struct sc8547_svooc *sv);
++void svooc_pps_offline(struct sc8547_svooc *sv, int online);
++const struct svooc_adapter_ops *svooc_pps_adapter(struct sc8547_svooc *sv, int online,
++						  int type);
++void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv);
++#else
++static inline int svooc_pps_init(struct sc8547_svooc *sv)
++{
++	return 0;
++}
++
++static inline void svooc_pps_cancel(struct sc8547_svooc *sv)
++{
++}
++
++static inline void svooc_pps_debugfs(struct sc8547_svooc *sv)
++{
++}
++
++static inline void svooc_pps_idle(struct sc8547_svooc *sv)
++{
++}
++
++static inline void svooc_pps_offline(struct sc8547_svooc *sv, int online)
++{
++}
++
++static inline const struct svooc_adapter_ops *svooc_pps_adapter(struct sc8547_svooc *sv,
++								int online, int type)
++{
++	return NULL;
++}
++
++static inline void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
++{
++}
++#endif
++
++#endif
+diff --git a/drivers/power/supply/sc8547_svooc.c b/drivers/power/supply/sc8547_svooc_core.c
+similarity index 86%
+rename from drivers/power/supply/sc8547_svooc.c
+rename to drivers/power/supply/sc8547_svooc_core.c
+index 66ff1556adb1..f5a56073589f 100644
+--- a/drivers/power/supply/sc8547_svooc.c
++++ b/drivers/power/supply/sc8547_svooc_core.c
+@@ -7,8 +7,16 @@
+  * The adapter regulates its output current; one or two 2:1 pumps halve its
+  * voltage into the battery. The Qualcomm USB supply keeps detecting the
+  * charger and gives up its input for the session.
++ *
++ * A USB PD source with a programmable power supply object is charged from
++ * through the same pumps: the USB supply makes the contract on the host's
++ * behalf and the session asks it for the voltage the pumps need. That
++ * back-end is sc8547_pps.c, linked in under CONFIG_CHARGER_SC8547_PPS; the
++ * session, the SuperVOOC exchange and the care of the pumps are here, and
++ * sc8547_svooc.h is what the two files share.
+  */
+ #include <linux/auxiliary_bus.h>
++#include <linux/bits.h>
+ #include <linux/debugfs.h>
+ #include <linux/iio/consumer.h>
+ #include <linux/jiffies.h>
+@@ -28,9 +36,11 @@
+ #include <linux/random.h>
+ #include <linux/regmap.h>
+ #include <linux/seq_file.h>
++#include <linux/string.h>
+ #include <linux/workqueue.h>
+ 
+ #include "sc8547_direct_policy.h"
++#include "sc8547_svooc.h"
+ 
+ #define SC8547_DPDM_CTRL	0x21
+ #define SC8547_DPDM_CTRL2	0x22
+@@ -111,9 +121,7 @@
+ #define SVOOC_RAMP_MS		3000
+ #define SVOOC_CHANGE_MS		1000
+ #define SVOOC_DISCHARGE_MS	7000
+-#define SVOOC_BUCK_MS		400
+ #define SVOOC_RESTORE_MS	3000
+-#define SVOOC_PLUG_MS		2000
+ 
+ static const char * const svooc_therm_names[SC8547_DIRECT_THERMS] = {
+ 	[SC8547_DIRECT_USB_CONNECTOR] = "usb-connector",
+@@ -122,142 +130,12 @@ static const char * const svooc_therm_names[SC8547_DIRECT_THERMS] = {
+ 	[SC8547_DIRECT_MOS] = "mos",
+ };
+ 
+-enum svooc_state {
+-	SVOOC_IDLE,
+-	SVOOC_IDENTIFY,		/* buck charging, answering identification */
+-	SVOOC_SUSPEND,		/* identified, buck input being suspended */
+-	SVOOC_GRANTED,		/* adapter raising VBUS to twice the battery */
+-	SVOOC_STARTING,		/* main pump enabled, first current pending */
+-	SVOOC_RUNNING,
+-	SVOOC_STOPPING,		/* hardware off, buck not yet restored */
+-	SVOOC_DONE,		/* until a retry or the adapter is unplugged */
+-};
+-
+ static const char * const svooc_state_names[] = {
+-	"idle", "identify", "suspend", "granted", "starting", "running",
+-	"stopping", "done",
+-};
+-
+-struct sc8547_svooc;
+-
+-/**
+- * struct svooc_adapter_ops - an adapter protocol behind the shared session
+- * @name: the protocol, for messages.
+- * @quiet_min_uv: the lowest VBUS at which the buck may be seen idle before the
+- *	pumps take over.
+- * @quiet_max_uv: the highest such VBUS.
+- * @restore_max_uv: the input is given back once VBUS is down to this.
+- * @pregrant_max_uv: VBUS may not exceed this before the adapter is granted.
+- * @setup: take the adapter's link, with the pumps prepared; a failure is
+- *	undone by @stop and @restore.
+- * @start: begin the exchange, under the lock, with the session initialised.
+- * @tick: the protocol's own checks on every tick, at @now.
+- * @busy: a current change is still in flight; none is asked for meanwhile.
+- * @change: ask the adapter for a current; a negative return stops the
+- *	session.
+- * @stop: the link off; after the pumps once a session ran, before them when
+- *	@setup failed.
+- * @restore: give the link back.
+- */
+-struct svooc_adapter_ops {
+-	const char *name;
+-	int quiet_min_uv;
+-	int quiet_max_uv;
+-	int restore_max_uv;
+-	int pregrant_max_uv;
+-	int (*setup)(struct sc8547_svooc *sv);
+-	int (*start)(struct sc8547_svooc *sv);
+-	int (*tick)(struct sc8547_svooc *sv, unsigned long now);
+-	bool (*busy)(struct sc8547_svooc *sv);
+-	int (*change)(struct sc8547_svooc *sv, int ua);
+-	int (*stop)(struct sc8547_svooc *sv);
+-	int (*restore)(struct sc8547_svooc *sv);
+-};
+-
+-struct sc8547_svooc {
+-	struct device *dev;
+-	struct sc8547 *main;
+-	struct sc8547 *second;
+-	struct regmap *regmap;
+-	struct mux_state *dpdm;
+-	struct iio_channel *therm[SC8547_DIRECT_THERMS];
+-	struct power_supply *usb;
+-	struct power_supply *battery;
+-	struct power_supply *psy;
+-	struct notifier_block notifier;
+-	struct delayed_work work;
+-	struct dentry *debugfs;
+-	/* Deep CPU idle states held off while the adapter talks. */
+-	struct pm_qos_request latency;
+-	/* Serializes the session between the PHY interrupt and the worker. */
+-	struct mutex lock;
+-	/* The adapter protocol of the session, chosen when it starts. */
+-	const struct svooc_adapter_ops *ops;
+-	struct oplus_svooc proto;
+-	enum svooc_state state;
+-	enum power_supply_charge_type mode;
+-	struct sc8547_sample sample[2];
+-	struct sc8547_direct_battery bat;
+-	int therm_mc[SC8547_DIRECT_THERMS];
+-	unsigned long plugged_at;
+-	unsigned long started;
+-	unsigned long last_rx;
+-	unsigned long enabled_at;
+-	unsigned long second_at;
+-	unsigned long ack_deadline;
+-	unsigned long change_deadline;
+-	unsigned long ramp_after;
+-	unsigned long discharge_since;
+-	unsigned long stopped_at;
+-	/* The main pump's last sample, @sample[0]. */
+-	unsigned long sampled_at;
+-	unsigned int ticks;
+-	unsigned int frames;
+-	unsigned int irqs;
+-	unsigned int ignored;
+-	/* The slowest reply, from the interrupt thread to the TX write. */
+-	unsigned int worst_us;
+-	unsigned int quiet;
+-	unsigned int disagree;
+-	/* The adapter's power class, from its model, once it is granted. */
+-	int class_w;
+-	/* The cell's cold rows, with their hysteresis. */
+-	enum sc8547_direct_cold cold;
+-	int limit_ua;
+-	int taper_ua;
+-	int target_ua;
+-	int applied_ua;
+-	int pending_ua;
+-	int error;
+-	/* The PHY's last RX byte and flags, for the stop message. */
+-	u8 rx;
+-	u8 flags;
+-	bool phy_on;
+-	bool route;
+-	bool buck_off;
+-	bool second_on;
+-	bool dual;
+-	bool change;
+-	unsigned int skipped;
+-	/* Frames with no command in a row, and the command before them. */
+-	unsigned int strays;
+-	u8 last_command;
+-	/* Current replies asked for again, ticks over the current, asked once. */
+-	unsigned int reasks;
+-	unsigned int over;
+-	bool over_asked;
+-	/* The second pump's failures to share, ticks it is not needed, given up. */
+-	unsigned int second_fails;
+-	unsigned int second_low;
+-	bool second_held;
+-	unsigned int retries;
+-	bool stopping;
+-	/* No session starts while the system is suspended; under the lock. */
+-	bool asleep;
++	"idle", "identify", "suspend", "pps-lift", "pps-hold", "granted",
++	"starting", "running", "stopping", "done",
+ };
+ 
+-static int svooc_get(struct power_supply *psy, enum power_supply_property prop,
+-		     int *value)
++int svooc_get(struct power_supply *psy, enum power_supply_property prop, int *value)
+ {
+ 	union power_supply_propval val;
+ 	int ret;
+@@ -268,7 +146,7 @@ static int svooc_get(struct power_supply *psy, enum power_supply_property prop,
+ 	return ret;
+ }
+ 
+-static int svooc_set_input(struct sc8547_svooc *sv, bool suspend)
++int svooc_set_input(struct sc8547_svooc *sv, bool suspend)
+ {
+ 	union power_supply_propval val = { .intval = suspend ? 0 : -1 };
+ 
+@@ -276,8 +154,7 @@ static int svooc_set_input(struct sc8547_svooc *sv, bool suspend)
+ 					 POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val);
+ }
+ 
+-static int svooc_read_battery(struct sc8547_svooc *sv,
+-			      struct sc8547_direct_battery *bat)
++int svooc_read_battery(struct sc8547_svooc *sv, struct sc8547_direct_battery *bat)
+ {
+ 	int ret;
+ 
+@@ -327,6 +204,17 @@ static int svooc_ibus(struct sc8547_svooc *sv)
+ 	return sv->sample[0].ibus_ua + (sv->second_on ? sv->sample[1].ibus_ua : 0);
+ }
+ 
++/* The buck must be seen idle three times before the grant. */
++bool svooc_quiet_sample(struct sc8547_svooc *sv, int usb_ua, int usb_uv)
++{
++	if (sc8547_direct_quiet(usb_ua, usb_uv, sv->ops->quiet_min_uv,
++				sv->ops->quiet_max_uv))
++		sv->quiet++;
++	else
++		sv->quiet = 0;
++	return sv->quiet >= 3;
++}
++
+ static int svooc_write_frame(struct sc8547_svooc *sv, unsigned int reg,
+ 			     u8 payload, bool shifted)
+ {
+@@ -388,7 +276,7 @@ static int svooc_phy_stop(struct sc8547_svooc *sv)
+ }
+ 
+ /* Turn the hardware off at once; the worker restores the buck. */
+-static void svooc_stop_locked(struct sc8547_svooc *sv, int error)
++void svooc_stop_locked(struct sc8547_svooc *sv, int error)
+ {
+ 	if (sv->state < SVOOC_IDENTIFY || sv->state >= SVOOC_STOPPING)
+ 		return;
+@@ -399,18 +287,23 @@ static void svooc_stop_locked(struct sc8547_svooc *sv, int error)
+ 			 sv->flags);
+ 	else
+ 		dev_info(sv->dev, "%s finished\n", sv->ops->name);
+-	if (sv->second && sc8547_disable(sv->second))
++	if (sv->second && sc8547_disable(sv->second)) {
+ 		dev_crit(sv->dev, "cannot stop the second pump\n");
+-	if (sc8547_disable(sv->main))
++		sv->pump_stuck = true;
++	}
++	if (sc8547_disable(sv->main)) {
+ 		dev_crit(sv->dev, "cannot stop the main pump\n");
++		sv->pump_stuck = true;
++	}
+ 	sv->phy_on = false;
+-	if (sv->ops->stop(sv))
+-		dev_err(sv->dev, "cannot stop the VOOC PHY\n");
++	if (sv->ops->stop && sv->ops->stop(sv))
++		dev_err(sv->dev, "%s\n", sv->ops->stop_failed);
+ 	sv->proto.permit = false;
+ 	sv->second_on = false;
+ 	sv->dual = false;
+ 	sv->pending_ua = 0;
+ 	sv->applied_ua = 0;
++	sv->stopped_in = sv->state;
+ 	sv->state = SVOOC_STOPPING;
+ 	sv->stopped_at = jiffies;
+ 	mod_delayed_work(system_highpri_wq, &sv->work, 0);
+@@ -753,6 +646,36 @@ static int svooc_vooc_restore(struct sc8547_svooc *sv)
+ 	return ret;
+ }
+ 
++/*
++ * The adapter drops its voltage once the exchange stops; the input is given
++ * back then, or after three seconds regardless.
++ */
++static int svooc_vooc_release(struct sc8547_svooc *sv)
++{
++	int online = 0, vbus = 0;
++
++	svooc_get(sv->usb, POWER_SUPPLY_PROP_ONLINE, &online);
++	svooc_get(sv->usb, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbus);
++	if (online && vbus > sv->ops->restore_max_uv && !sv->stopping &&
++	    time_before(jiffies, sv->stopped_at + msecs_to_jiffies(SVOOC_RESTORE_MS)))
++		return 100;
++	if (svooc_set_input(sv, false))
++		dev_err(sv->dev, "cannot restore the charger input\n");
++	return 0;
++}
++
++/*
++ * Like the factory driver, retry after a protocol failure or a timeout; the
++ * adapter drops back to 5 V and answers a new handshake. A charger that
++ * never sent a frame is no SuperVOOC adapter, and each attempt takes its
++ * D+/D- lines.
++ */
++static bool svooc_vooc_retry(struct sc8547_svooc *sv)
++{
++	return (sv->error == -EPROTO || sv->error == -ETIMEDOUT) && sv->frames &&
++	       sv->retries < SVOOC_RETRIES;
++}
++
+ /* The adapter holds 5 V until it is granted and drops back to it after. */
+ static const struct svooc_adapter_ops svooc_vooc_ops = {
+ 	.name = "SuperVOOC",
+@@ -760,6 +683,8 @@ static const struct svooc_adapter_ops svooc_vooc_ops = {
+ 	.quiet_max_uv = 5500000,
+ 	.restore_max_uv = 5500000,
+ 	.pregrant_max_uv = 5500000,
++	.stop_failed = "cannot stop the VOOC PHY",
++	.restore_failed = "cannot release D+/D-",
+ 	.setup = svooc_vooc_setup,
+ 	.start = svooc_vooc_start,
+ 	.tick = svooc_vooc_tick,
+@@ -767,6 +692,8 @@ static const struct svooc_adapter_ops svooc_vooc_ops = {
+ 	.change = svooc_vooc_change,
+ 	.stop = svooc_phy_stop,
+ 	.restore = svooc_vooc_restore,
++	.release = svooc_vooc_release,
++	.retry = svooc_vooc_retry,
+ };
+ 
+ /* The adapter protocol the charger calls for, or NULL. */
+@@ -779,11 +706,12 @@ static const struct svooc_adapter_ops *svooc_adapter(struct sc8547_svooc *sv)
+ 	    svooc_get(sv->usb, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbus))
+ 		return NULL;
+ 	/* SuperVOOC adapters present as a dedicated or proprietary charger at 5 V. */
+-	if ((type == POWER_SUPPLY_USB_TYPE_DCP ||
++	if ((READ_ONCE(sv->protocols) & SVOOC_PROTOCOL_VOOC) &&
++	    (type == POWER_SUPPLY_USB_TYPE_DCP ||
+ 	     type == POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID) &&
+ 	    vbus >= svooc_vooc_ops.quiet_min_uv && vbus <= svooc_vooc_ops.quiet_max_uv)
+ 		return &svooc_vooc_ops;
+-	return NULL;
++	return svooc_pps_adapter(sv, online, type);
+ }
+ 
+ static void svooc_start(struct sc8547_svooc *sv)
+@@ -792,6 +720,7 @@ static void svooc_start(struct sc8547_svooc *sv)
+ 	struct sc8547_direct_battery bat;
+ 	int therm[SC8547_DIRECT_THERMS], ret;
+ 
++	svooc_pps_idle(sv);
+ 	if (sv->mode != POWER_SUPPLY_CHARGE_TYPE_FAST)
+ 		return;
+ 	ops = svooc_adapter(sv);
+@@ -830,13 +759,17 @@ static void svooc_start(struct sc8547_svooc *sv)
+ 		ret = ops->setup(sv);
+ 	if (ret) {
+ 		dev_warn(sv->dev, "cannot start %s: %d\n", ops->name, ret);
+-		ops->stop(sv);
++		if (ops->stop)
++			ops->stop(sv);
+ 		if (sv->second)
+ 			sc8547_disable(sv->second);
+ 		sc8547_disable(sv->main);
+-		ops->restore(sv);
++		if (ops->restore)
++			ops->restore(sv);
+ 		mutex_lock(&sv->lock);
+ 		sv->error = ret;
++		/* No session ran: a retry rule keyed on where one stopped sees none. */
++		sv->stopped_in = SVOOC_IDLE;
+ 		sv->state = SVOOC_DONE;
+ 		mutex_unlock(&sv->lock);
+ 		return;
+@@ -860,6 +793,8 @@ static void svooc_start(struct sc8547_svooc *sv)
+ 	sv->second_fails = 0;
+ 	sv->second_low = 0;
+ 	sv->second_held = false;
++	sv->stopped_in = SVOOC_IDLE;
++	sv->pump_stuck = false;
+ 	sv->ticks = 0;
+ 	sv->taper_ua = sv->limit_ua;
+ 	sv->target_ua = 0;
+@@ -1027,7 +962,8 @@ static int svooc_check(struct sc8547_svooc *sv)
+ 	ret = sv->ops->tick(sv, now);
+ 	if (ret)
+ 		return ret;
+-	if (sv->state < SVOOC_RUNNING &&
++	/* A held PD PPS bus is where that session stops until the pumps join. */
++	if (sv->state < SVOOC_RUNNING && sv->state != SVOOC_PPS_HOLD &&
+ 	    time_after(now, sv->started + msecs_to_jiffies(SVOOC_IDENTIFY_MS)))
+ 		return -ETIMEDOUT;
+ 	if (sv->bat.health != POWER_SUPPLY_HEALTH_GOOD ||
+@@ -1085,18 +1021,22 @@ static void svooc_tick(struct sc8547_svooc *sv)
+ 	bool second_fault = false;
+ 	int second = 0;
+ 	enum svooc_state state;
++	bool slow;
+ 	int ret;
+ 
+ 	mutex_lock(&sv->lock);
+ 	state = sv->state;
++	/* A back-end with a worker of its own reads the supplies there. */
++	slow = sv->ops->slow;
+ 	sv->ticks++;
+-	read_bat = !(sv->ticks % 4);
++	read_bat = !slow && !(sv->ticks % 4);
+ 	read_therm = !(sv->ticks % 10);
+ 	/* While the adapter talks, the PHY interrupt samples the main pump. */
+-	read_main = time_after(jiffies, sv->sampled_at + msecs_to_jiffies(SVOOC_SAMPLE_MS));
++	read_main = slow ||
++		    time_after(jiffies, sv->sampled_at + msecs_to_jiffies(SVOOC_SAMPLE_MS));
+ 	mutex_unlock(&sv->lock);
+ 	/* Once VBUS rises the PMIC reports USB offline; the pumps watch it. */
+-	read_usb = state < SVOOC_GRANTED && (read_bat || state == SVOOC_SUSPEND);
++	read_usb = !slow && state < SVOOC_GRANTED && (read_bat || state == SVOOC_SUSPEND);
+ 
+ 	/* Slow reads outside the lock: the PHY must answer within milliseconds. */
+ 	ret = read_main ? sc8547_sample(sv->main, &sample[0]) : 0;
+@@ -1146,20 +1086,14 @@ static void svooc_tick(struct sc8547_svooc *sv)
+ 		goto stop;
+ 	}
+ 
+-	if (sv->state == SVOOC_IDENTIFY && sv->proto.identified) {
++	if (!slow && sv->state == SVOOC_IDENTIFY && sv->proto.identified) {
+ 		sv->state = SVOOC_SUSPEND;
+ 		sv->quiet = 0;
+ 		sv->buck_off = true;
+ 		sv->ack_deadline = jiffies + msecs_to_jiffies(SVOOC_BUCK_MS);
+ 		suspend = true;
+-	} else if (sv->state == SVOOC_SUSPEND && !sv->proto.permit) {
+-		/* The buck must be seen idle three times before the grant. */
+-		if (sc8547_direct_quiet(usb_ua, usb_uv, sv->ops->quiet_min_uv,
+-					sv->ops->quiet_max_uv))
+-			sv->quiet++;
+-		else
+-			sv->quiet = 0;
+-		if (sv->quiet >= 3)
++	} else if (!slow && sv->state == SVOOC_SUSPEND && !sv->proto.permit) {
++		if (svooc_quiet_sample(sv, usb_ua, usb_uv))
+ 			sv->proto.permit = true;
+ 		else if (time_after(jiffies, sv->ack_deadline))
+ 			ret = -ETIMEDOUT;
+@@ -1195,24 +1129,23 @@ static void svooc_tick(struct sc8547_svooc *sv)
+ 		power_supply_changed(sv->psy);
+ }
+ 
+-/* With the pumps off, give the adapter's link and the input back. */
++/*
++ * With the pumps off, give the adapter's link and the input back; the
++ * back-end says when the input may go, and asks to be called again until
++ * then.
++ */
+ static void svooc_restore(struct sc8547_svooc *sv)
+ {
+-	int online = 0, vbus = 0;
++	int again;
+ 
+-	if (sv->ops->restore(sv))
+-		dev_err(sv->dev, "cannot release D+/D-\n");
++	if (sv->ops->restore && sv->ops->restore(sv))
++		dev_err(sv->dev, "%s\n", sv->ops->restore_failed);
+ 	if (sv->buck_off) {
+-		/* The adapter drops its voltage once the exchange stops. */
+-		svooc_get(sv->usb, POWER_SUPPLY_PROP_ONLINE, &online);
+-		svooc_get(sv->usb, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbus);
+-		if (online && vbus > sv->ops->restore_max_uv && !sv->stopping &&
+-		    time_before(jiffies, sv->stopped_at + msecs_to_jiffies(SVOOC_RESTORE_MS))) {
+-			mod_delayed_work(system_highpri_wq, &sv->work, msecs_to_jiffies(100));
++		again = sv->ops->release(sv);
++		if (again > 0) {
++			mod_delayed_work(system_highpri_wq, &sv->work, msecs_to_jiffies(again));
+ 			return;
+ 		}
+-		if (svooc_set_input(sv, false))
+-			dev_err(sv->dev, "cannot restore the charger input\n");
+ 		sv->buck_off = false;
+ 	}
+ 	mutex_lock(&sv->lock);
+@@ -1228,10 +1161,8 @@ static void svooc_restore(struct sc8547_svooc *sv)
+ }
+ 
+ /*
+- * A replug starts over. Like the factory driver, retry after a protocol
+- * failure or a timeout while the adapter stays plugged in; it drops back
+- * to 5 V and answers a new handshake. A charger that never sent a frame
+- * is no SuperVOOC adapter, and each attempt takes its D+/D- lines.
++ * A replug starts over. A failed session may be retried while the adapter
++ * stays plugged in, on the back-end's terms.
+  */
+ static void svooc_done(struct sc8547_svooc *sv)
+ {
+@@ -1239,15 +1170,15 @@ static void svooc_done(struct sc8547_svooc *sv)
+ 	bool restart = false;
+ 	int online = 0;
+ 
+-	svooc_get(sv->usb, POWER_SUPPLY_PROP_ONLINE, &online);
++	if (!svooc_get(sv->usb, POWER_SUPPLY_PROP_ONLINE, &online))
++		svooc_pps_offline(sv, online);
+ 	mutex_lock(&sv->lock);
+ 	retry_at = sv->stopped_at + msecs_to_jiffies(SVOOC_RETRY_MS);
+ 	if (!online) {
+ 		sv->state = SVOOC_IDLE;
+ 		sv->error = 0;
+ 		sv->retries = 0;
+-	} else if ((sv->error == -EPROTO || sv->error == -ETIMEDOUT) && sv->frames &&
+-		   sv->retries < SVOOC_RETRIES && sv->mode == POWER_SUPPLY_CHARGE_TYPE_FAST) {
++	} else if (sv->ops->retry(sv) && sv->mode == POWER_SUPPLY_CHARGE_TYPE_FAST) {
+ 		if (time_before(jiffies, retry_at)) {
+ 			mod_delayed_work(system_highpri_wq, &sv->work, retry_at - jiffies);
+ 		} else {
+@@ -1346,7 +1277,8 @@ static int svooc_get_property(struct power_supply *psy,
+ 						svooc_ibus(sv), 1000000) : 0;
+ 		break;
+ 	case POWER_SUPPLY_PROP_MODEL_NAME:
+-		val->strval = "SuperVOOC";
++		val->strval = sv->state >= SVOOC_IDENTIFY && sv->state <= SVOOC_STOPPING ?
++			      sv->ops->name : "SuperVOOC";
+ 		break;
+ 	default:
+ 		ret = -EINVAL;
+@@ -1422,6 +1354,7 @@ static int svooc_status_show(struct seq_file *s, void *data)
+ 		   sv->bat.capacity, sv->bat.temp);
+ 	seq_printf(s, "thermistors %d %d %d %d mC\n", sv->therm_mc[0],
+ 		   sv->therm_mc[1], sv->therm_mc[2], sv->therm_mc[3]);
++	svooc_pps_status(s, sv);
+ 	mutex_unlock(&sv->lock);
+ 	return 0;
+ }
+@@ -1443,6 +1376,7 @@ static void svooc_cleanup(void *data)
+ 	svooc_stop_locked(sv, -ESHUTDOWN);
+ 	mutex_unlock(&sv->lock);
+ 	cancel_delayed_work_sync(&sv->work);
++	svooc_pps_cancel(sv);
+ 	if (sv->state == SVOOC_STOPPING)
+ 		svooc_restore(sv);
+ 	if (cpu_latency_qos_request_active(&sv->latency))
+@@ -1490,8 +1424,12 @@ static int svooc_probe(struct auxiliary_device *adev,
+ 	sv->mode = POWER_SUPPLY_CHARGE_TYPE_FAST;
+ 	sv->proto.circuit = SVOOC_CIRCUIT;
+ 	sv->plugged_at = jiffies;
++	sv->protocols = SVOOC_PROTOCOL_VOOC;
+ 	mutex_init(&sv->lock);
+ 	INIT_DELAYED_WORK(&sv->work, svooc_work);
++	ret = svooc_pps_init(sv);
++	if (ret)
++		return ret;
+ 	ret = svooc_get_curve(sv);
+ 	if (ret)
+ 		return ret;
+@@ -1540,6 +1478,7 @@ static int svooc_probe(struct auxiliary_device *adev,
+ 	device_init_wakeup(dev, true);
+ 	sv->debugfs = debugfs_create_dir(dev_name(dev), NULL);
+ 	debugfs_create_file("status", 0444, sv->debugfs, sv, &svooc_status_fops);
++	svooc_pps_debugfs(sv);
+ 	sc8547_set_phy_handler(sv->main, svooc_phy_irq, sv);
+ 	sv->notifier.notifier_call = svooc_supply_changed;
+ 	ret = power_supply_reg_notifier(&sv->notifier);
+@@ -1574,6 +1513,7 @@ static void svooc_shutdown(struct auxiliary_device *adev)
+ 	svooc_stop_locked(sv, -ESHUTDOWN);
+ 	mutex_unlock(&sv->lock);
+ 	cancel_delayed_work_sync(&sv->work);
++	svooc_pps_cancel(sv);
+ 	if (sv->state == SVOOC_STOPPING)
+ 		svooc_restore(sv);
+ }
+-- 
+2.53.0
+

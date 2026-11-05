@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Wed, 4 Nov 2026 22:29:44 -0800
+Subject: [PATCH 1/2] power: supply: sc8547: let a client read the latched
+ status registers
+
+The pump driver is the only reader of the SC8547D's STATUS register by
+design: reading it clears its flags, so sc8547_check_locked() latches
+whatever it sees into the pump's health, under the pump's lock, at every
+prepare, enable, sample and interrupt, and a fault stops a running pump.
+A direct charging driver that wants the pump's view of its input on
+record - the PD PPS back-end that follows reads STATUS, PROTECTION and
+IBUS_OCP once at the end of its lift, for the VBUS comparator bits and
+the UCP deglitch setting at that voltage - would have to read them
+through sc8547_regmap(), which exists for the VOOC PHY, outside the
+pump's lock and behind its latch: a flag raised between two samples
+would be consumed there instead of being kept and stopping the pump.
+
+Add sc8547_read_status(): the three registers of the latch and
+IBUS_OCP, read under the pump's lock and fed through the same latch as a
+sample's, the raw bytes returned in a struct sc8547_status for the
+client to log. After a fault the call returns -EIO with the bytes filled
+in, the pump stopped and unprepared, as a sample would leave it; a pump
+not prepared answers -EINVAL. sc8547_check_locked() gains the optional
+out-parameter; its four callers pass NULL and behave as before. No
+functional change for the pump driver's own paths.
+
+[rebased 2026-11-04 for the Ubuntu iceland port onto the series through 0097: 0083 changed the
+PHY and pump set-up in sc8547_charger.c after this was written; the three-way merge of the staged
+revision-3 file against the series had no conflict.]
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ drivers/power/supply/sc8547_charger.c | 61 ++++++++++++++++++++++++---
+ include/linux/power/sc8547.h          | 16 +++++++
+ 2 files changed, 71 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/power/supply/sc8547_charger.c b/drivers/power/supply/sc8547_charger.c
+index 0a8fed699368..221cde6f9e86 100644
+--- a/drivers/power/supply/sc8547_charger.c
++++ b/drivers/power/supply/sc8547_charger.c
+@@ -195,9 +195,11 @@ static int sc8547_fault_health(unsigned int status, unsigned int protection,
+ 
+ /*
+  * Reading the status clears its flags, so every reader latches what it saw.
+- * A fault stops a running pump.
++ * A fault stops a running pump. The raw bytes go to @regs, when asked for,
++ * before the latch decides.
+  */
+-static int sc8547_check_locked(struct sc8547 *cp, bool *switching)
++static int sc8547_check_locked(struct sc8547 *cp, bool *switching,
++			       struct sc8547_status *regs)
+ {
+ 	unsigned int status, protection, mode;
+ 	int health, ret;
+@@ -211,6 +213,11 @@ static int sc8547_check_locked(struct sc8547 *cp, bool *switching)
+ 		return ret;
+ 	if (switching)
+ 		*switching = status & SC8547_STATUS_SWITCHING;
++	if (regs) {
++		regs->status = status;
++		regs->protection = protection;
++		regs->mode = mode;
++	}
+ 	health = sc8547_fault_health(status, protection, mode);
+ 	if (health == POWER_SUPPLY_HEALTH_GOOD)
+ 		return cp->health == POWER_SUPPLY_HEALTH_GOOD ? 0 : -EIO;
+@@ -330,7 +337,7 @@ int sc8547_prepare(struct sc8547 *cp)
+ 		ret = -EIO;
+ 	if (!ret) {
+ 		cp->health = POWER_SUPPLY_HEALTH_GOOD;
+-		ret = sc8547_check_locked(cp, NULL);
++		ret = sc8547_check_locked(cp, NULL, NULL);
+ 	}
+ 	cp->last = (struct sc8547_sample){};
+ 	cp->prepared = !ret;
+@@ -344,13 +351,15 @@ EXPORT_SYMBOL_GPL(sc8547_prepare);
+  * @cp: a prepared pump
+  *
+  * The caller must keep calling sc8547_sample() while the pump runs.
++ *
++ * Return: 0 once the pump switches, or a negative error with the pump off.
+  */
+ int sc8547_enable(struct sc8547 *cp)
+ {
+ 	int ret;
+ 
+ 	mutex_lock(&cp->lock);
+-	ret = cp->prepared ? sc8547_check_locked(cp, NULL) : -EINVAL;
++	ret = cp->prepared ? sc8547_check_locked(cp, NULL, NULL) : -EINVAL;
+ 	if (!ret)
+ 		ret = regmap_update_bits(cp->regmap, SC8547_MODE,
+ 					 SC8547_MODE_WATCHDOG, SC8547_WATCHDOG_1S);
+@@ -429,7 +438,7 @@ int sc8547_sample(struct sc8547 *cp, struct sc8547_sample *sample)
+ 	 * the adapter waits only a few milliseconds for it.
+ 	 */
+ 	mutex_lock(&cp->lock);
+-	ret = cp->prepared ? sc8547_check_locked(cp, &sample->switching) : -EINVAL;
++	ret = cp->prepared ? sc8547_check_locked(cp, &sample->switching, NULL) : -EINVAL;
+ 	/* Reading the control register services the watchdog. */
+ 	if (!ret)
+ 		ret = regmap_read(cp->regmap, SC8547_CONTROL, &control);
+@@ -447,6 +456,46 @@ int sc8547_sample(struct sc8547 *cp, struct sc8547_sample *sample)
+ }
+ EXPORT_SYMBOL_GPL(sc8547_sample);
+ 
++/**
++ * sc8547_read_status() - read the status registers through the fault latch
++ * @cp: a prepared pump
++ * @regs: the raw bytes
++ *
++ * STATUS clears its flags when read, so a direct charging driver that wants
++ * the pump's view of its input on record must not read it behind the pump
++ * driver's back: here the registers are read under the pump's lock and what
++ * they say goes through the same latch as a sample's, so that a flag raised
++ * since the last sample is kept and, as at a sample, stops a running pump.
++ * IBUS_OCP, which carries the UCP deglitch setting and nothing the latch
++ * reads, is read with them.
++ *
++ * Return: 0; -EIO after a fault, with @regs filled in all the same (the
++ * fault has stopped the pump and left it unprepared); -EINVAL for a pump not
++ * prepared; or the I2C error, with @regs not to be read.
++ */
++int sc8547_read_status(struct sc8547 *cp, struct sc8547_status *regs)
++{
++	unsigned int ocp;
++	int ret, err;
++
++	mutex_lock(&cp->lock);
++	if (!cp->prepared) {
++		ret = -EINVAL;
++	} else {
++		ret = sc8547_check_locked(cp, NULL, regs);
++		if (!ret || ret == -EIO) {
++			err = regmap_read(cp->regmap, SC8547_IBUS_OCP, &ocp);
++			if (err)
++				ret = err;
++			else
++				regs->ibus_ocp = ocp;
++		}
++	}
++	mutex_unlock(&cp->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(sc8547_read_status);
++
+ /**
+  * sc8547_set_phy_handler() - dispatch the shared interrupt to the VOOC PHY
+  * @cp: the pump
+@@ -477,7 +526,7 @@ static irqreturn_t sc8547_irq(int irq, void *data)
+ 	mutex_unlock(&cp->phy_lock);
+ 	mutex_lock(&cp->lock);
+ 	health = cp->health;
+-	sc8547_check_locked(cp, NULL);
++	sc8547_check_locked(cp, NULL, NULL);
+ 	health ^= cp->health;
+ 	mutex_unlock(&cp->lock);
+ 	if (health)
+diff --git a/include/linux/power/sc8547.h b/include/linux/power/sc8547.h
+index 5480f9271d39..3230ba9577f5 100644
+--- a/include/linux/power/sc8547.h
++++ b/include/linux/power/sc8547.h
+@@ -31,6 +31,21 @@ struct sc8547_sample {
+ 	bool switching;
+ };
+ 
++/**
++ * struct sc8547_status - the pump's status registers, as read through its fault latch
++ * @status: STATUS (0x06): the comparators and the flags, which reading clears;
++ *	bits 5 and 4 are the VBUS low and high comparators of the 2:1 window.
++ * @protection: PROTECTION (0x0e): the protection flags.
++ * @mode: MODE (0x09): the watchdog and its timeout flag.
++ * @ibus_ocp: IBUS_OCP (0x05): the input current limit and the UCP deglitch bit.
++ */
++struct sc8547_status {
++	u8 status;
++	u8 protection;
++	u8 mode;
++	u8 ibus_ocp;
++};
++
+ struct sc8547 *sc8547_get(struct device *consumer, struct fwnode_handle *fwnode);
+ struct regmap *sc8547_regmap(struct sc8547 *cp);
+ int sc8547_prepare(struct sc8547 *cp);
+@@ -38,6 +53,7 @@ int sc8547_enable(struct sc8547 *cp);
+ int sc8547_disable(struct sc8547 *cp);
+ int sc8547_stop(struct sc8547 *cp);
+ int sc8547_sample(struct sc8547 *cp, struct sc8547_sample *sample);
++int sc8547_read_status(struct sc8547 *cp, struct sc8547_status *regs);
+ void sc8547_set_phy_handler(struct sc8547 *cp, void (*handler)(void *data),
+ 			    void *data);
+ 
+-- 
+2.53.0
+
