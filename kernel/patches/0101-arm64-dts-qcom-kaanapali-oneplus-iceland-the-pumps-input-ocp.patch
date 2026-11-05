@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Thu, 5 Nov 2026 13:20:21 -0800
+Subject: [PATCH] arm64: dts: qcom: kaanapali-oneplus-iceland: the pumps' input
+ OCP as the vendor sets it
+
+The SC8547D's input over-current protection stops the converter the moment
+its input current crosses the limit, and a 2:1 pump fed from a voltage source
+sees its input current jump with every sag of its output: an app launch on
+the tablet sags the pack a hundred millivolts and the pump answers with an
+ampere more at its input for a few tens of milliseconds. At the 3.6 A this
+file had asked for, seven PD PPS sessions on the OnePlus Pad 4 ended that way
+(F7a, 2026-11-05), each on a load step, with the latched flag register
+carrying the IBUS_OCP flag once the driver read it (0100).
+
+The vendor's own driver sets this pump's limit at 5.7 A on the main pump and
+5.4 A on the second, and its software holds each under 4 A; the limits here
+are the same, and this port's session rules keep guarding what the plan
+meant them to - 3.3 A per pump sustained over 200 ms, the RDO plus 300 mA
+for a second, 60 W - while the hardware limit is left to the spikes it was
+made for.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+index 624d669c4bf7..de92e2a4e7dd 100644
+--- a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
++++ b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+@@ -1084,7 +1084,7 @@ charge_pump_second: charge-pump@6a {
+ 
+ 		southchip,vbat-ovp-microvolt = <4850000>;
+ 		southchip,vbus-ovp-microvolt = <10500000>;
+-		southchip,ibus-ocp-microamp = <3600000>;
++		southchip,ibus-ocp-microamp = <5400000>;
+ 		southchip,switching-frequency-hz = <600000>;
+ 	};
+ };
+@@ -1126,7 +1126,7 @@ charge_pump_main: charge-pump@6a {
+ 
+ 		southchip,vbat-ovp-microvolt = <4850000>;
+ 		southchip,vbus-ovp-microvolt = <10500000>;
+-		southchip,ibus-ocp-microamp = <3600000>;
++		southchip,ibus-ocp-microamp = <5700000>;
+ 		southchip,switching-frequency-hz = <500000>;
+ 		southchip,always-otg-en;
+ 
+-- 
+2.53.0
+
