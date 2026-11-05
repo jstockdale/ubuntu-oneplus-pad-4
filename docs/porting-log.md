@@ -4688,3 +4688,7 @@ binds, the register header and our own research report, by four parallel readers
   previous shutdown's reason; ramoops in #50 is the Q32 witness.
 - Open single-variable revisions before C4: the RDO margin 1.0 A (rev 6), the single-pump setpoint back to 3.0 A and the
   window guard re-based now that the OCP is the understood limit (rev 7).
+- **Attempt 12 (rev 6, the RDO 1.0 A over the setpoint):** 30 minutes, zero stops and zero restarts with Chrome and
+  high-resolution YouTube launched on the tablet; the largest input-current frame 3.38 A, absorbed. Past 85 % the ladder
+  and the taper took the target to the 1.5 A minimum and the request reached the 9.5 V cap at 4.46 V — the first flight of
+  both, and the cap's first bite.
