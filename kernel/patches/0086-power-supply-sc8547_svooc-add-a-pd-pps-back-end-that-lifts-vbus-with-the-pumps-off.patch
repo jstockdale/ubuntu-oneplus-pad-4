@@ -166,7 +166,23 @@ series, four conflicts, all additive: both sides' new policy functions and decla
 D-series' new session fields (latency, class_w, cold, strays, last_command, reasks, over, over_asked,
 second_fails, second_low, second_held) ported into the shared header this commit introduces, both
 sides' session-start resets kept; the D-series' debugfs status line and the two-sense reading are the
-later 0081/0084 forms. Both Kconfig builds W=1 clean on arm64 after the rebase; KUnit re-run.]
+later 0081/0084 forms. Both Kconfig builds W=1 clean on arm64 after the rebase; KUnit 30/30 under UML.
+
+Revision 5, from the F5a flights of the same evening on the OnePlus Pad 4 with the owner's Anker
+PPS source: (1) an upward step of the lift is taken only once the bus has arrived within 200 mV of
+the request in force, except the first step after the entry, which also goes once the entry is a
+second old; a downward step once the bus has arrived or the request is a second old; an overshoot
+counts once per excursion above the window, not per poll — attempt 1 had stepped +2 V twice within
+2 s on a bus the source had not yet moved, landed at the cap and been stopped by three polls of one
+overshoot. (2) A request the bus has not followed within 1.5 s is written again, up to three times
+per step, then the lift fails; a bus move that lands within 200 mV of the request in force is the
+arrival, not a move — the firmware's charger log showed that right after the entry the source
+re-advertises its capabilities and the firmware's policy engine re-evaluates them and falls back to
+the fixed 5 V object on its own, the supply still reporting online 2, so a request written during
+that renegotiation takes effect only when written again (attempt 2 was stopped as "bus moved" when
+the keep-alive's re-write five seconds later was followed). Attempt 3 then lifted to 2·VBAT + 150 mV
+in four steps in 3.8 s, held 60 s within 16 mV of the request with the pumps off, read the pump's
+registers through the latch, and exited to the 9 V contract.]
 
 Signed-off-by: John Stockdale <jstockdale@gmail.com>
 Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
@@ -176,10 +192,10 @@ Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
  drivers/power/supply/sc8547_direct_policy.c   |   73 +
  drivers/power/supply/sc8547_direct_policy.h   |  249 +++-
  .../power/supply/sc8547_direct_policy_test.c  |  268 ++++
- drivers/power/supply/sc8547_pps.c             | 1221 +++++++++++++++++
+ drivers/power/supply/sc8547_pps.c             | 1273 +++++++++++++++++
  drivers/power/supply/sc8547_svooc.h           |  250 ++++
  .../{sc8547_svooc.c => sc8547_svooc_core.c}   |  300 ++--
- 8 files changed, 2195 insertions(+), 181 deletions(-)
+ 8 files changed, 2247 insertions(+), 181 deletions(-)
  create mode 100644 drivers/power/supply/sc8547_pps.c
  create mode 100644 drivers/power/supply/sc8547_svooc.h
  rename drivers/power/supply/{sc8547_svooc.c => sc8547_svooc_core.c} (86%)
@@ -886,10 +902,10 @@ index 512e01dd4069..9abe29b9c138 100644
  
 diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
 new file mode 100644
-index 000000000000..57faf5a202a8
+index 000000000000..441ca443880b
 --- /dev/null
 +++ b/drivers/power/supply/sc8547_pps.c
-@@ -0,0 +1,1221 @@
+@@ -0,0 +1,1273 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PD PPS direct charging through the SC8547D pumps: the second back-end of
@@ -946,6 +962,9 @@ index 000000000000..57faf5a202a8
 +#define SVOOC_PPS_USB_MS	1000
 +#define SVOOC_PPS_POLL_MS	500
 +#define SVOOC_PPS_KEEPALIVE_MS	5000
++/* A request the bus has not followed is written again after this, this often. */
++#define SVOOC_PPS_NUDGE_MS	1500
++#define SVOOC_PPS_NUDGES	3
 +#define SVOOC_PPS_SETTLE_MS	1000
 +#define SVOOC_PPS_SWEEP_MS	5000
 +#define SVOOC_PPS_EXIT_MS	3000
@@ -982,9 +1001,12 @@ index 000000000000..57faf5a202a8
 + * @writing: a request write is in flight, since @write_at.
 + * @write_at: when it was issued.
 + * @result: the last firmware result of a request, entry or exit write.
-+ * @rewrites: unchanged requests re-written as keep-alives.
++ * @rewrites: unchanged requests re-written as keep-alives or nudges.
++ * @nudge: the slow worker is to write the request in force again.
++ * @nudges: how often the request in force has been nudged.
 + * @steps: requests that changed the voltage.
-+ * @overshoots: polls of the lift that found VBUS above the window.
++ * @overshoots: excursions of the lift above the window, counted once each.
++ * @above: the last poll of the lift found VBUS above the window.
 + * @cap_warned: the lift was told once that the cap binds below its target.
 + * @landed_uv: the lift target when the lift landed; the sweep's floor.
 + * @bat_at: when @sv->bat was last read by the slow worker.
@@ -1045,8 +1067,11 @@ index 000000000000..57faf5a202a8
 +	unsigned long write_at;
 +	int result;
 +	unsigned int rewrites;
++	bool nudge;
++	unsigned int nudges;
 +	unsigned int steps;
 +	unsigned int overshoots;
++	bool above;
 +	bool cap_warned;
 +	int landed_uv;
 +	unsigned long bat_at;
@@ -1242,8 +1267,11 @@ index 000000000000..57faf5a202a8
 +	p->writing = false;
 +	p->result = 0;
 +	p->rewrites = 0;
++	p->nudge = false;
++	p->nudges = 0;
 +	p->steps = 0;
 +	p->overshoots = 0;
++	p->above = false;
 +	p->cap_warned = false;
 +	p->landed_uv = 0;
 +	p->usb_online = SVOOC_PPS_FIXED_ONLINE;
@@ -1330,7 +1358,7 @@ index 000000000000..57faf5a202a8
 +	struct svooc_pps *p = sv->pps;
 +	const struct sc8547_sample *m = &sv->sample[0];
 +	int ceiling, target, step, req, ret;
-+	bool settled, switching, lost;
++	bool settled, arrived, switching, lost;
 +
 +	if (sv->state == SVOOC_SUSPEND) {
 +		/* The three quiet samples have 400 ms from the acknowledged suspension. */
@@ -1394,8 +1422,16 @@ index 000000000000..57faf5a202a8
 +
 +	if (time_before(now, p->poll_at + msecs_to_jiffies(SVOOC_PPS_POLL_MS)))
 +		return 0;
-+	/* Two polls under one settled request must see the same bus. */
-+	if (!p->writing && p->req_uv == p->sent_uv &&
++	arrived = abs(m->vbus_uv - p->sent_uv) <= SC8547_DIRECT_PPS_PREGRANT_MARGIN_UV;
++	/*
++	 * Two polls under one settled request must see the same bus, unless
++	 * the move is the bus arriving at that request: on this firmware the
++	 * source re-advertises its capabilities right after the entry and the
++	 * policy engine falls back to the fixed 5 V object, so a request
++	 * written meanwhile is only followed once written again (F5a attempt
++	 * 2, 2026-11-04: 5.0 V to 7.5 V five seconds after the 7.5 V request).
++	 */
++	if (!p->writing && p->req_uv == p->sent_uv && !arrived &&
 +	    time_after_eq(p->poll_at, p->sent_at + msecs_to_jiffies(SVOOC_PPS_SETTLE_MS)) &&
 +	    sc8547_direct_pps_moved(p->poll_vbus_uv, m->vbus_uv)) {
 +		dev_warn(sv->dev, "PD PPS bus moved from %d to %d uV under a %d mV request\n",
@@ -1406,10 +1442,19 @@ index 000000000000..57faf5a202a8
 +	p->poll_vbus_uv = m->vbus_uv;
 +	if (p->writing || p->req_uv != p->sent_uv)
 +		return 0;
-+	/* A bus still on its way to the request is not stepped from. */
-+	if (!settled &&
-+	    abs(m->vbus_uv - p->sent_uv) > SC8547_DIRECT_PPS_PREGRANT_MARGIN_UV)
++	/* A request the bus has not followed is written again, a bounded number of times. */
++	if (!arrived && sv->state == SVOOC_PPS_LIFT &&
++	    time_after_eq(now, max(p->sent_at, p->alive_at) + msecs_to_jiffies(SVOOC_PPS_NUDGE_MS))) {
++		if (p->nudges >= SVOOC_PPS_NUDGES) {
++			dev_warn(sv->dev, "PD PPS bus %d uV never followed the %d mV request (%u nudges)\n",
++				 m->vbus_uv, p->sent_uv / 1000, p->nudges);
++			return -ETIMEDOUT;
++		}
++		p->nudges++;
++		p->nudge = true;
++		mod_delayed_work(system_highpri_wq, &p->work, 0);
 +		return 0;
++	}
 +
 +	if (sv->state == SVOOC_PPS_LIFT) {
 +		target = sc8547_direct_pps_lift_target_uv(sv->bat.uv, p->delta_uv);
@@ -1418,8 +1463,23 @@ index 000000000000..57faf5a202a8
 +			svooc_pps_lifted(sv, target, now);
 +			return 0;
 +		}
-+		if (step < 0)
++		/* An overshoot is one excursion above the window, however many polls it lasts. */
++		if (step < 0 && !p->above)
 +			p->overshoots++;
++		p->above = step < 0;
++		/*
++		 * Upwards only from a bus that has arrived at the request in force:
++		 * F5a attempt 1 (2026-11-04) stepped +2 V twice within 2 s on a bus
++		 * the source had not yet moved, landed at the cap and overshot. The
++		 * exception is the first step, since the source holds the entry's
++		 * bus 500 mV under the 5.5 V request (F2.3, F5a): it goes once the
++		 * entry is a second old. Downwards once the bus has arrived or the
++		 * request is a second old, since an unloaded bus may not fall on
++		 * its own. The lift's 10 s is the backstop for a source that never
++		 * follows.
++		 */
++		if (step > 0 ? !arrived && (p->steps || !settled) : !arrived && !settled)
++			return 0;
 +		req = sc8547_direct_pps_lift_request_uv(p->sent_uv, step, p->apdo_min_uv,
 +							p->cap_uv);
 +		if (req != p->sent_uv) {
@@ -1431,6 +1491,9 @@ index 000000000000..57faf5a202a8
 +		}
 +		return 0;
 +	}
++	/* A bus still on its way to the request is not swept from. */
++	if (!settled && !arrived)
++		return 0;
 +	/*
 +	 * The hold: the bench may sweep the request, never below where the
 +	 * lift landed and never past the cap, which binds last.
@@ -1498,11 +1561,12 @@ index 000000000000..57faf5a202a8
 +		read_usb = time_after_eq(jiffies, p->usb_at + msecs_to_jiffies(SVOOC_PPS_USB_MS));
 +		read_regs = p->read_regs;
 +		p->read_regs = false;
-+		if (!p->writing && (p->req_uv != p->sent_uv ||
++		if (!p->writing && (p->req_uv != p->sent_uv || p->nudge ||
 +				    time_after_eq(jiffies, p->alive_at +
 +						  msecs_to_jiffies(SVOOC_PPS_KEEPALIVE_MS)))) {
 +			write = true;
 +			req_uv = p->req_uv;
++			p->nudge = false;
 +			p->writing = true;
 +			p->write_at = jiffies;
 +		}
@@ -1519,6 +1583,7 @@ index 000000000000..57faf5a202a8
 +				p->prev_uv = p->sent_uv;
 +				p->sent_uv = req_uv;
 +				p->sent_at = jiffies;
++				p->nudges = 0;
 +				p->steps++;
 +			} else {
 +				p->rewrites++;
@@ -1651,6 +1716,9 @@ index 000000000000..57faf5a202a8
 +		p->poll_at = jiffies;
 +		p->poll_vbus_uv = sv->sample[0].vbus_uv;
 +		p->overshoots = 0;
++		p->above = false;
++		p->nudge = false;
++		p->nudges = 0;
 +		sv->state = SVOOC_PPS_LIFT;
 +		dev_info(sv->dev, "PD PPS contract at %d mV %d mA of %d-%d mV %d mA, lifting to %d mV\n",
 +			 SVOOC_PPS_ENTRY_UV / 1000, SVOOC_PPS_ENTRY_UA / 1000,
