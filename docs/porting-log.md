@@ -4592,3 +4592,50 @@ F5b lifted to 8.1 V in three steps, one nudge covering the firmware's fallback a
 ## 2026-11-05 — C2: the first switching under PD PPS, and F6 passes three runs
 
 C2 (0098) enables the main pump in the lift window with the request current at the entry's 1 A and holds it under stock's voltage law, with two bench knobs: `switch_ua` and a `stall_ms` that starves the pump's watchdog on purpose. Written after midnight on the flown C1, KUnit 31 of 31, both builds W=1 clean. The owner drilled the hard-reset gesture first (Power with Volume-Up, about 12 s to the reset, 6 s more to the login screen; Power alone does nothing; Power with Volume-Down is fastboot). Run 1 switched the pump within a second of the enable and held 0.9 to 1.1 A for a minute with the law stepping 40 mV both ways around its band, the Anker's meter reading 7 W, the battery charging net positive with the screen on; its first attempt had been stopped at 39 s by an over-RDO check written per sample, which one 1.32 A reading tripped — the stop now wants a second of excess, as the SuperVOOC rule does. Run 2 pulled the cable at 1 A: the driver's lost rule ended the session, both pumps verified off, the exit with the source gone released the input at 0.17 V, and the connector decayed through 156, 99 and 66 mV over three seconds, so the pump's permanently set OTG_EN sources nothing back (Q25). Run 3 starved the pump's watchdog: the SC8547D stopped the pump itself 1.2 s after its samples ceased, the bus sat at the request with the pump off, and the driver stopped the session at its first sample after the stall and exited to the 9 V contract, the buck resuming by itself (Q27, the backstop the unattended-safety argument rests on). Its first attempt was refused by the enable gate on 1.25 mV of ADC noise, now given half a law step of tolerance; its second was ended by the bench script's own fault witness before the driver could react, now expected during a stall. C2 is flown at revision 3; C3 is next.
+
+## 2026-11-05, night and morning — PD PPS C3: the current law flown (F7a attempts 1–5), the pump's own window found
+
+The C3 flight modules (0099 draft) went up five times on the OnePlus Pad 4 with the Anker on its 5–11 V 5 A APDO,
+each attempt one revision further, every stop traced to its register-level cause before the next build. The
+host kept a heartbeat for the bench's dead-man timer, a kernel-journal mirror, the charger firmware's log through
+`pmic_pdcharger_ulog`, and from attempt 2 on the regmap trace events filtered to the two pumps: every register
+read and write of the SC8547Ds at the session's 20 Hz, decoded afterwards into STATUS/PROTECTION/MODE and the
+frozen ADC (IBUS, VBUS, VAC, VOUT, VBAT, die).
+
+- **Attempt 1 (C3 draft, 60 %):** lift 7.5 → 8.2 V, the pump on at the 1 A RDO, the current law 1.5/2.0/2.5/3.0 A in
+  four polls, the voltage law +40 mV per poll to 9.04 V with IBUS following to 2.9 A, the battery +4.1 A — then
+  `stopped in running: -5` with nothing else logged. Every path the frame's error can take was read: the one silent
+  -EIO is the shared running check's "main pump not switching" — the pump had stopped on its own, no fault latched,
+  no witness.
+- **Attempt 2 (same modules, trace on):** 25 W at the source, 15 s at 3.0–3.1 A, the law hunting 2.9 ↔ 3.1 A on
+  40 mV steps (one step moves ≈ 0.5 A at 3 A), then a 52 ms frame with IBUS 2.98 → 3.44 A as the pump's output sagged
+  21 mV (a 2:1 pump doubles a sag at its input) tripped the shared 3.3 A-per-pump rule on one sample: -ERANGE.
+- **Revision 2a** kept the pump's STATUS byte in every sample and logged it when a session ends for a stopped pump,
+  and debounced the shared current/power rules to four samples in a row (200 ms), the hardware OCP (3.6 A) being the
+  spike's guard as the plan's H4 row meant. **Attempt 3:** the same stop as attempt 1, now witnessed — STATUS 0x12,
+  the VBUS-high comparator, read 52 ms after the event.
+- **Revision 2b** gave the RDO a 300 mA margin over the setpoint (the source's current limit no longer the operating
+  point), regulated the measured current to the setpoint with a ±150 mA band and 20 mV steps near it, made the pump
+  driver's interrupt log STATUS the moment a running pump stops, and kept the session's own line to the running
+  state. **Attempt 4:** the law held 2.87–3.02 A for 2.5 minutes with no hunting; then the interrupt read STATUS 0x12
+  21 ms after the last switching frame. Across all stops the pump's input stood at **1.030 × twice its output**; it
+  had run for minutes at 1.027. A fit over 3110 frames: VBUS − 2·VOUT = 14 mV + 74 mΩ × IBUS, so the SC8547D's
+  VBUS_IN_RANGE ceiling sits near 3.2 A for one pump on this board. The factory driver disables that window only on
+  its slave pump (`oplus,use_slave_cp`, REG 0x3C) and keeps its master under ≈ 2.5 A.
+- **Revision 2c:** one pump is asked for 2.5 A at most under PPS (1.0234 by the fit, twice the worst transient's
+  margin), and the voltage law also reads the pump's own input and output: no climb past 1.0245 × 2·VOUT, down past
+  1.0265. A first cut with thresholds that would have capped the law near 2.1 A was caught by the KUnit vector for
+  the 1 A point. **Attempt 5:** 24 min 27 s at the setpoint — IBUS 2.36–2.50 A (mean 2.38), ≈ 21 W into the pump,
+  the battery +3.4 to +4.5 A, 65 → 77 %, cell ≤ 25 °C, die ≤ 32.5 °C, no hunting — ended 5.5 min short when the PMIC
+  ADC returned its invalid marker on a thermistor channel and the session treated the read error as fatal; the
+  CL-stall rule had also misread four 20 mV steps once.
+- **Revision 2d:** a failed thermistor conversion keeps the last reading (stale after 3 s); the stall rule counts
+  millivolts asked (160 mV). Built, KUnit 33/33, staged; swapped in this morning.
+
+Findings carried into the plan: the pump's 2:1 window (Q22's high threshold), the interrupt witness (Q28/Q31), the
+Anker's current limit above 3.12 A at a 3.0 A RDO (Q30), and **Q32: one silent reset overnight at 100 % on the
+Anker, 06:03:33, idle, no unplug, with the rev 2c flight modules loaded and the driver idle** (a second abrupt boot at
+09:27:01 came while the owner was using the tablet on the charger, with the shipped modules; whether it was a restart
+or a reset is not known) — the PMIC PON block's bytes were read on the new boot and await decoding; a ramoops
+region is wanted, and the flight modules cannot be excluded for it. The module-link lesson: the kernel's directory make target
+compiles but does not relink `.ko`; the single-target form does, and `M=` litters the source tree.

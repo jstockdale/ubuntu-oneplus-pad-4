@@ -33,32 +33,278 @@ previous commit still refuses the third counted attempt); nothing after a
 thermal or window stop, a pump fault or a refusal, and nothing for a start
 that failed before a session ran.
 
+Two things the first two flights of this commit taught (F7a attempts 1 and
+2, 2026-11-05, both at the 3 A target, 25 W at the source):
+
+The shared running check ended a session with -EIO when one sample read the
+main pump not switching, and said nothing else: the pump latches no fault
+when it stops on its own, and its STATUS byte - the VBUS comparators of the
+2:1 window in bits 5 and 4 - had been read and dropped. The sample now keeps
+that byte, and the session says what it read when it stops for it.
+
+A current rule of the same check, 3.3 A per pump, ended a session on one
+sample of 3.44 A inside a 52 ms frame, while the pump's output dipped 21 mV:
+a 2:1 pump answers a sag of its output at once, with twice the sag at its
+input, and the source's current limit only later. The current and power
+rules now want four samples in a row, 200 ms at the 50 ms tick; the pump's
+own OCP, 3.6 A, guards the spike, as the plan always meant it to.
+
+The third flight (F7a attempt 3) had the witness: the pump stopped on its
+own within a 52 ms frame of an input-current spike to 3.25 A, STATUS 0x12
+once the bus had risen unloaded to the request, no fault latched. Regulated
+to the RDO by voltage, the source was one load spike away from its current
+limit, and either its foldback or the spike's own sag put the pump out of
+its 2:1 window. So the RDO now sits 300 mA over the law's setpoint, within
+the object and the pumps' maximum: the source's limit is a margin above the
+operating current, not at it. The voltage law regulates the measured
+current to the setpoint with a band of 150 mA either side and 20 mV steps
+within 500 mA of it (a 40 mV step moved the current by about 0.5 A at 3 A on
+this board, and the law hunted 2.9 <-> 3.1 A on it); 40 mV steps farther
+away; the over-RDO stop unchanged. The pump driver's interrupt says once,
+when a running pump stops switching, what the comparators read at that
+moment, before the bus has moved on, and the session's own line is kept to
+the running state (the soft start is not a stop).
+
+The fourth flight held the setpoint for two and a half minutes and then
+stopped the same way, and the pump's interrupt read STATUS 0x12 twenty
+milliseconds after the last switching sample: the VBUS-high comparator.
+At every stop the pump's input stood at 1.030 times twice its output; it
+had run for minutes at 1.027. That is the SC8547D's VBUS_IN_RANGE ceiling,
+which the factory driver disables only on its slave pump and which, with
+the pump path's 80 mOhm, puts the single pump's limit near 3.2 A. So one
+pump is asked for 2.5 A at most, where the factory host also keeps each of
+its two, and the voltage law reads the pump's own input and output as well
+as its current: the request does not climb past 1.020 times twice the
+output and comes down past 1.025, whatever the current says.
+
+The fifth flight held the setpoint for twenty-four minutes and ended on
+a thermistor read: the PMIC ADC returned its invalid marker once, and the
+session treated the error as a fault. A failed thermistor conversion now
+keeps the last reading, said once, and the session ends only when no
+fresh reading has come for three seconds. The same flight misread the
+source as current-limited once: the stall rule counted four upward steps,
+and four 20 mV steps ask for 80 mV, which the source follows late; it now
+counts the millivolts asked, 160 of them.
+
 The pure pieces join the policy library with KUnit: the current law's
 ladder on both sides and at the target, the target's bounds and its
-granularity. Nothing of this commit has run on the tablet yet: F7a of the
-plan is its flight, the ramp to 3 A on one pump, a 30 min soak, and a
-reboot during a session.
+granularity, the RDO's margin and bounds, the voltage law's bands, steps
+and window, the stall rule in millivolts, the run of samples the current
+rules want.
 
 Signed-off-by: John Stockdale <jstockdale@gmail.com>
 Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
 ---
- drivers/power/supply/sc8547_direct_policy.h   |  53 +++++++++
- .../power/supply/sc8547_direct_policy_test.c  |  20 ++++
- drivers/power/supply/sc8547_pps.c             | 112 ++++++++++++++++--
- drivers/power/supply/sc8547_svooc.h           |   1 +
- drivers/power/supply/sc8547_svooc_core.c      |  12 +-
- 5 files changed, 184 insertions(+), 14 deletions(-)
+ drivers/power/supply/sc8547_charger.c         |  23 +-
+ drivers/power/supply/sc8547_direct_policy.c   |  22 +-
+ drivers/power/supply/sc8547_direct_policy.h   | 209 ++++++++++++--
+ .../power/supply/sc8547_direct_policy_test.c  | 268 +++++++++++++-----
+ drivers/power/supply/sc8547_pps.c             | 149 +++++++++-
+ drivers/power/supply/sc8547_svooc.h           |   5 +
+ drivers/power/supply/sc8547_svooc_core.c      |  49 +++-
+ include/linux/power/sc8547.h                  |   5 +
+ 8 files changed, 607 insertions(+), 123 deletions(-)
 
+diff --git a/drivers/power/supply/sc8547_charger.c b/drivers/power/supply/sc8547_charger.c
+index 221cde6f9e86..576fcd7b4518 100644
+--- a/drivers/power/supply/sc8547_charger.c
++++ b/drivers/power/supply/sc8547_charger.c
+@@ -100,6 +100,8 @@ struct sc8547 {
+ 	bool always_otg;
+ 	bool prepared;
+ 	bool enabled;
++	/* The interrupt said once why the pump stopped switching. */
++	bool stop_said;
+ };
+ 
+ static const struct reg_sequence sc8547_defaults[] = {
+@@ -365,6 +367,7 @@ int sc8547_enable(struct sc8547 *cp)
+ 					 SC8547_MODE_WATCHDOG, SC8547_WATCHDOG_1S);
+ 	if (!ret) {
+ 		cp->enabled = true;
++		cp->stop_said = false;
+ 		ret = regmap_write(cp->regmap, SC8547_CONTROL,
+ 				   cp->control | SC8547_CONTROL_EN);
+ 	}
+@@ -430,6 +433,7 @@ EXPORT_SYMBOL_GPL(sc8547_stop);
+  */
+ int sc8547_sample(struct sc8547 *cp, struct sc8547_sample *sample)
+ {
++	struct sc8547_status regs = {};
+ 	unsigned int control;
+ 	int ret;
+ 
+@@ -438,7 +442,9 @@ int sc8547_sample(struct sc8547 *cp, struct sc8547_sample *sample)
+ 	 * the adapter waits only a few milliseconds for it.
+ 	 */
+ 	mutex_lock(&cp->lock);
+-	ret = cp->prepared ? sc8547_check_locked(cp, &sample->switching, NULL) : -EINVAL;
++	ret = cp->prepared ? sc8547_check_locked(cp, &sample->switching, &regs) : -EINVAL;
++	/* The raw byte, for a pump that stopped switching without a fault. */
++	sample->status = regs.status;
+ 	/* Reading the control register services the watchdog. */
+ 	if (!ret)
+ 		ret = regmap_read(cp->regmap, SC8547_CONTROL, &control);
+@@ -517,7 +523,9 @@ EXPORT_SYMBOL_GPL(sc8547_set_phy_handler);
+ static irqreturn_t sc8547_irq(int irq, void *data)
+ {
+ 	struct sc8547 *cp = data;
+-	int health;
++	struct sc8547_status regs = {};
++	bool switching = false;
++	int health, ret;
+ 
+ 	/* The PHY answers the adapter within milliseconds: it goes first. */
+ 	mutex_lock(&cp->phy_lock);
+@@ -526,7 +534,16 @@ static irqreturn_t sc8547_irq(int irq, void *data)
+ 	mutex_unlock(&cp->phy_lock);
+ 	mutex_lock(&cp->lock);
+ 	health = cp->health;
+-	sc8547_check_locked(cp, NULL, NULL);
++	ret = sc8547_check_locked(cp, &switching, &regs);
++	/*
++	 * A pump that stops on its own latches no fault, and the comparators of
++	 * its 2:1 window are live bits: read here, before the bus has moved on.
++	 */
++	if (!ret && cp->enabled && cp->last.switching && !switching && !cp->stop_said) {
++		cp->stop_said = true;
++		dev_info(cp->dev, "switching stopped: status %02x protection %02x mode %02x\n",
++			 regs.status, regs.protection, regs.mode);
++	}
+ 	health ^= cp->health;
+ 	mutex_unlock(&cp->lock);
+ 	if (health)
+diff --git a/drivers/power/supply/sc8547_direct_policy.c b/drivers/power/supply/sc8547_direct_policy.c
+index d6688cb00c2b..222b66ac667f 100644
+--- a/drivers/power/supply/sc8547_direct_policy.c
++++ b/drivers/power/supply/sc8547_direct_policy.c
+@@ -278,6 +278,8 @@ EXPORT_SYMBOL_GPL(sc8547_direct_regulate_target_ua);
+  * @dual: both pumps share the current
+  * @disagree: how many samples in a row the pumps' VBUS disagreed, kept by
+  *	the caller and updated here
++ * @over: how many samples in a row a current or the power was over its
++ *	limit, kept by the caller and updated here
+  *
+  * VBUS is held against both readings of the battery: the gauge's, which
+  * carries the drop to the cell under current and lags a step of the
+@@ -286,12 +288,13 @@ EXPORT_SYMBOL_GPL(sc8547_direct_regulate_target_ua);
+  * caller's to see off, not a fault of the session.
+  *
+  * Return: 0, -EIO when the main pump does not switch, -ERANGE when a
+- * voltage, a current or the power left its window.
++ * voltage left its window, or a current or the power for
++ * SC8547_DIRECT_OVER_SAMPLES samples in a row.
+  */
+ int sc8547_direct_running_ok(const struct sc8547_sample *main,
+ 			     const struct sc8547_sample *second, int vbat_uv,
+ 			     int limit_ua, bool second_on, bool dual,
+-			     unsigned int *disagree)
++			     unsigned int *disagree, unsigned int *over)
+ {
+ 	int ibus = main->ibus_ua + (second_on ? second->ibus_ua : 0);
+ 	s64 power = (s64)main->vbus_uv * ibus;
+@@ -303,14 +306,19 @@ int sc8547_direct_running_ok(const struct sc8547_sample *main,
+ 		return -ERANGE;
+ 	/*
+ 	 * Each pump within its own maximum; the main alone within it while
+-	 * the second is not enabled, and the pair within the limit.
++	 * the second is not enabled, and the pair within the limit. For a run
++	 * of samples: the pump answers a sag of its output at once and the
++	 * source's current limit only later, so one frame may read high.
+ 	 */
+ 	if (ibus > limit_ua + 300000 || main->ibus_ua > SC8547_DIRECT_PUMP_MAX_UA ||
+ 	    (!second_on && ibus > SC8547_DIRECT_PUMP_MAX_UA) ||
+-	    power > SC8547_DIRECT_POWER_MAX_UW * 1000000)
+-		return -ERANGE;
+-	if (second_on && second->ibus_ua > SC8547_DIRECT_PUMP_MAX_UA)
+-		return -ERANGE;
++	    (second_on && second->ibus_ua > SC8547_DIRECT_PUMP_MAX_UA) ||
++	    power > SC8547_DIRECT_POWER_MAX_UW * 1000000) {
++		if (++*over >= SC8547_DIRECT_OVER_SAMPLES)
++			return -ERANGE;
++	} else {
++		*over = 0;
++	}
+ 	/* The pumps are sampled in turn: one pair may straddle a step. */
+ 	if (second_on && abs(second->vbus_uv - main->vbus_uv) > 250000) {
+ 		if (++*disagree > 1)
 diff --git a/drivers/power/supply/sc8547_direct_policy.h b/drivers/power/supply/sc8547_direct_policy.h
-index 8a8891b0fc96..ed6223054c7b 100644
+index 8a8891b0fc96..96e95a6cc6ef 100644
 --- a/drivers/power/supply/sc8547_direct_policy.h
 +++ b/drivers/power/supply/sc8547_direct_policy.h
-@@ -137,6 +137,15 @@ enum sc8547_direct_cold {
+@@ -24,6 +24,13 @@
+  */
+ #define SC8547_DIRECT_SECOND_OFF_UA	1100000
+ #define SC8547_DIRECT_SINGLE_UA		3000000
++/*
++ * A current or power rule ends a session after this many samples in a row
++ * (200 ms at the 50 ms tick). A 2:1 pump doubles a sag of its output at its
++ * input: F7a attempt 2 (2026-11-05) read 3.44 A for one 52 ms frame while
++ * VOUT dipped 21 mV at 3.0 A. The pump's own OCP, 3.6 A, is the spike's guard.
++ */
++#define SC8547_DIRECT_OVER_SAMPLES	4
+ /* Hard stops: the cell and the pump die, in tenths of a degree Celsius. */
+ #define SC8547_DIRECT_CELL_MAX_DC	440
+ #define SC8547_DIRECT_DIE_MAX_DC	700
+@@ -121,22 +128,58 @@ enum sc8547_direct_cold {
+ /*
+  * The hold with a pump switching (C2): the source is asked for 1 A through the
+  * RDO and the request voltage follows the measured input current, the voltage
+- * law of stock's third-party PPS session: +40 mV while the pumps draw 100 mA or
+- * more under the RDO, nothing within 100 mA of it, -40 mV up to 300 mA over,
+- * a stop beyond. Four +40 mV steps that raise the current by less than 50 mA
+- * mean the source is current-limited at the RDO (or the drop ate the steps):
+- * the request is held. The request never goes below twice the battery voltage
+- * plus 100 mV. A switching pump that carries under 300 mA at four polls in a
+- * row is not charging.
+- */
+-#define SC8547_DIRECT_PPS_HOLD_BAND_UA		100000
++ * law of stock's third-party PPS session, around the law's setpoint: +40 mV
++ * while the pumps draw 150 mA or more under it, nothing within 150 mA, -40 mV
++ * over it, 20 mV steps within 500 mA of it (a 40 mV step moves the input
++ * current by about 0.5 A at 3 A on this board: F7a attempt 2, 2026-11-05,
++ * hunted 2.9 <-> 3.1 A on 40 mV steps); a stop beyond 300 mA over the RDO. The
++ * RDO itself sits 300 mA over the setpoint (C3 rev 2b): regulated to the RDO by
++ * voltage, the source was one load spike away from its current limit, and the
++ * pump stopped through its 2:1 window (F7a attempts 1 and 3). 160 mV of upward
++ * steps that raise the current by less than 50 mA mean the source is
++ * current-limited (or the drop ate the steps): the request is held. The
++ * request never goes below twice the battery voltage plus 100 mV. A switching
++ * pump that carries under 300 mA at four polls in a row is not charging.
++ */
++#define SC8547_DIRECT_PPS_HOLD_BAND_UA		150000
+ #define SC8547_DIRECT_PPS_HOLD_OVER_UA		300000
+ #define SC8547_DIRECT_PPS_HOLD_STEP_UV		40000
++#define SC8547_DIRECT_PPS_HOLD_FINE_UV		20000
++#define SC8547_DIRECT_PPS_HOLD_FINE_UA		500000
++#define SC8547_DIRECT_PPS_RDO_MARGIN_UA		300000
++/*
++ * The pump's own 2:1 window: the SC8547D stops switching once its input
++ * reaches 1.03 times twice its output (F7a, 2026-11-05: four stops at
++ * 1.0298-1.0300 of 2 x VOUT, minutes of running at 1.0275; its interrupt read
++ * STATUS 0x12, the VBUS-high comparator, 21 ms after the last switching
++ * sample). The pump's input runs 14 mV + 74 mOhm x IBUS over twice its output
++ * on this board (3110 frames of attempts 3 and 4), so the ceiling is near
++ * 3.2 A for one pump, and 2.5 A sits at 1.0234 with twice the worst transient
++ * seen (+0.0033 in 150 ms) in hand: under PPS one pump is asked for 2.5 A at
++ * most - where the factory host keeps each of its two - and against drift
++ * (a warm path, a cable) the request neither climbs past 1.0245 nor stays
++ * past 1.0265 of 2 x VOUT, whatever the current says. The factory driver
++ * disables the window (REG 0x3c bit 6) on its slave pump only; the main pump
++ * keeps it.
++ */
++#define SC8547_DIRECT_PPS_SINGLE_UA		2500000
++#define SC8547_DIRECT_PPS_WINDOW_HOLD_PERMILLE	10245
++#define SC8547_DIRECT_PPS_WINDOW_DOWN_PERMILLE	10265
+ #define SC8547_DIRECT_PPS_FLOOR_MARGIN_UV	100000
+-#define SC8547_DIRECT_PPS_STALL_STEPS		4
++#define SC8547_DIRECT_PPS_STALL_UV		160000
  #define SC8547_DIRECT_PPS_STALL_RISE_UA		50000
  #define SC8547_DIRECT_PPS_PUMP_IDLE_UA		300000
  #define SC8547_DIRECT_PPS_PUMP_IDLE_POLLS	4
 +/*
-+ * The current law (C3): the RDO's current steps toward the session's target
++ * The current law (C3): the RDO's current steps toward the RDO for the
++ * session's target (the setpoint plus the margin)
 + * by distance, 500, 300, 100 or 50 mA per 500 ms poll, down as well as up,
 + * on the source's 50 mA granularity; once the target has been reached,
 + * increases come 100 mA every three seconds, as the shared ramp does.
@@ -69,7 +315,87 @@ index 8a8891b0fc96..ed6223054c7b 100644
  
  enum sc8547_direct_therm {
  	SC8547_DIRECT_USB_CONNECTOR,
-@@ -536,4 +545,48 @@ static inline bool sc8547_direct_pps_pump_idle(int ibus_ua, bool switching)
+@@ -187,7 +230,7 @@ int sc8547_direct_regulate_target_ua(int limit_ua, int *taper_ua, int vbat_uv,
+ int sc8547_direct_running_ok(const struct sc8547_sample *main,
+ 			     const struct sc8547_sample *second, int vbat_uv,
+ 			     int limit_ua, bool second_on, bool dual,
+-			     unsigned int *disagree);
++			     unsigned int *disagree, unsigned int *over);
+ bool sc8547_direct_second_join(const struct sc8547_sample *main,
+ 			       const struct sc8547_sample *second);
+ bool sc8547_direct_second_shared(const struct sc8547_sample *main,
+@@ -464,22 +507,38 @@ static inline int sc8547_direct_pps_sweep_uv(int sent_uv, int target_uv)
+ 	return max(sent_uv - SC8547_DIRECT_PPS_SWEEP_UV, target_uv);
+ }
+ 
++/**
++ * sc8547_direct_pps_over_rdo() - the pumps draw more than 300 mA over the RDO
++ * @ibus_ua: the pumps' total input current
++ * @rdo_ua: the current asked for through the RDO
++ */
++static inline bool sc8547_direct_pps_over_rdo(int ibus_ua, int rdo_ua)
++{
++	return ibus_ua > rdo_ua + SC8547_DIRECT_PPS_HOLD_OVER_UA;
++}
++
+ /**
+  * sc8547_direct_pps_hold_step_uv() - the voltage law under a held RDO
+  * @ibus_ua: the pumps' total input current
+- * @req_ua: the current asked for through the RDO
+- * @step_uv: the change of request: +40 mV, 0 or -40 mV
++ * @set_ua: the law's setpoint, the current the pumps should draw
++ * @rdo_ua: the current asked for through the RDO, the margin over the setpoint
++ * @step_uv: the change of request: +40, +20, 0, -20 or -40 mV
+  *
+  * Return: 0, or -ERANGE when the pumps draw more than 300 mA over the RDO.
+  */
+-static inline int sc8547_direct_pps_hold_step_uv(int ibus_ua, int req_ua, int *step_uv)
++static inline int sc8547_direct_pps_hold_step_uv(int ibus_ua, int set_ua, int rdo_ua,
++						 int *step_uv)
+ {
+-	if (ibus_ua > req_ua + SC8547_DIRECT_PPS_HOLD_OVER_UA)
++	int d = ibus_ua - set_ua;
++	int step = abs(d) < SC8547_DIRECT_PPS_HOLD_FINE_UA ? SC8547_DIRECT_PPS_HOLD_FINE_UV :
++		   SC8547_DIRECT_PPS_HOLD_STEP_UV;
++
++	if (sc8547_direct_pps_over_rdo(ibus_ua, rdo_ua))
+ 		return -ERANGE;
+-	if (ibus_ua < req_ua - SC8547_DIRECT_PPS_HOLD_BAND_UA)
+-		*step_uv = SC8547_DIRECT_PPS_HOLD_STEP_UV;
+-	else if (ibus_ua > req_ua + SC8547_DIRECT_PPS_HOLD_BAND_UA)
+-		*step_uv = -SC8547_DIRECT_PPS_HOLD_STEP_UV;
++	if (d < -SC8547_DIRECT_PPS_HOLD_BAND_UA)
++		*step_uv = step;
++	else if (d > SC8547_DIRECT_PPS_HOLD_BAND_UA)
++		*step_uv = -step;
+ 	else
+ 		*step_uv = 0;
+ 	return 0;
+@@ -513,14 +572,19 @@ static inline int sc8547_direct_pps_hold_request_uv(int sent_uv, int step_uv, in
+ 
+ /**
+  * sc8547_direct_pps_stalled() - the source is current-limited at the RDO
+- * @up_steps: +40 mV steps asked for in a row
++ * @up_uv: what the upward steps in a row have asked for in all
+  * @rise_ua: how much the input current rose since the first of them
+  *
+- * Return: true after four steps that raised the current by less than 50 mA.
++ * Four 40 mV steps' worth, 160 mV, that raised the current by less than
++ * 50 mA. Counted in millivolts since the steps come in two sizes: four 20 mV
++ * steps, which the source follows late, misread a 2.24 A pump as
++ * current-limited (F7a attempt 5, 2026-11-05).
++ *
++ * Return: true when the source is current-limited.
+  */
+-static inline bool sc8547_direct_pps_stalled(unsigned int up_steps, int rise_ua)
++static inline bool sc8547_direct_pps_stalled(int up_uv, int rise_ua)
+ {
+-	return up_steps >= SC8547_DIRECT_PPS_STALL_STEPS &&
++	return up_uv >= SC8547_DIRECT_PPS_STALL_UV &&
+ 	       rise_ua < SC8547_DIRECT_PPS_STALL_RISE_UA;
+ }
+ 
+@@ -536,4 +600,103 @@ static inline bool sc8547_direct_pps_pump_idle(int ibus_ua, bool switching)
  	return switching && ibus_ua < SC8547_DIRECT_PPS_PUMP_IDLE_UA;
  }
  
@@ -106,23 +432,451 @@ index 8a8891b0fc96..ed6223054c7b 100644
 + * @single: only the main pump carries the session
 + *
 + * Return: the target, rounded down to the source's 50 mA, bounded by the
-+ * object and, with one pump, by the single-pump current.
++ * object and, with one pump, by the single-pump current under PPS (2.5 A,
++ * inside the pump's own 2:1 window).
 + */
 +static inline int sc8547_direct_pps_target_ua(int regulate_ua, int apdo_max_ua, bool single)
 +{
 +	int ua = min(regulate_ua, apdo_max_ua);
 +
 +	if (single)
-+		ua = min(ua, SC8547_DIRECT_SINGLE_UA);
++		ua = min(ua, SC8547_DIRECT_PPS_SINGLE_UA);
++	return ua / SC8547_DIRECT_PPS_CURRENT_STEP_UA * SC8547_DIRECT_PPS_CURRENT_STEP_UA;
++}
++
++/**
++ * sc8547_direct_pps_window_step() - the pump's 2:1 window, ahead of its comparator
++ * @vbus_uv: the main pump's input, its own reading
++ * @vout_uv: the main pump's output, its own reading
++ * @step_uv: the voltage law's step, limited here
++ *
++ * The request does not climb once the input is past 1.0245 times twice the
++ * output and comes down 20 mV per poll past 1.0265, before the chip's own
++ * ceiling at 1.03 stops the pump (the thresholds in ten-thousandths).
++ *
++ * Return: true when the window changed the step.
++ */
++static inline bool sc8547_direct_pps_window_step(int vbus_uv, int vout_uv, int *step_uv)
++{
++	s64 vbus = (s64)vbus_uv * 10000, vout2 = 2 * (s64)vout_uv;
++
++	if (vout_uv <= 0)
++		return false;
++	if (vbus > vout2 * SC8547_DIRECT_PPS_WINDOW_DOWN_PERMILLE) {
++		if (*step_uv == -SC8547_DIRECT_PPS_HOLD_FINE_UV)
++			return false;
++		*step_uv = -SC8547_DIRECT_PPS_HOLD_FINE_UV;
++		return true;
++	}
++	if (vbus > vout2 * SC8547_DIRECT_PPS_WINDOW_HOLD_PERMILLE && *step_uv > 0) {
++		*step_uv = 0;
++		return true;
++	}
++	return false;
++}
++
++/**
++ * sc8547_direct_pps_rdo_ua() - the RDO current for a setpoint
++ * @set_ua: the law's setpoint, see sc8547_direct_pps_target_ua()
++ * @apdo_max_ua: the object's maximum current
++ * @single: only the main pump carries the session
++ *
++ * The source's current limit is the RDO: 300 mA over the setpoint, so that a
++ * load spike at the pumps' output (a 2:1 pump doubles it at its input) does
++ * not put the source into current-limit mode and the pump out of its 2:1
++ * window (F7a attempts 1 and 3, 2026-11-05: the pump stopped on spikes to
++ * 3.25 A with the RDO at 3.0 A). Bounded by the object and the pumps'
++ * maximum, on the source's 50 mA.
++ *
++ * Return: the RDO current.
++ */
++static inline int sc8547_direct_pps_rdo_ua(int set_ua, int apdo_max_ua, bool single)
++{
++	int ua = min(set_ua + SC8547_DIRECT_PPS_RDO_MARGIN_UA, apdo_max_ua);
++
++	ua = min(ua, single ? SC8547_DIRECT_PUMP_MAX_UA : 2 * SC8547_DIRECT_PUMP_MAX_UA);
 +	return ua / SC8547_DIRECT_PPS_CURRENT_STEP_UA * SC8547_DIRECT_PPS_CURRENT_STEP_UA;
 +}
 +
  #endif
 diff --git a/drivers/power/supply/sc8547_direct_policy_test.c b/drivers/power/supply/sc8547_direct_policy_test.c
-index d962ebcd05d6..868495eada4b 100644
+index d962ebcd05d6..fcdf4ec735ac 100644
 --- a/drivers/power/supply/sc8547_direct_policy_test.c
 +++ b/drivers/power/supply/sc8547_direct_policy_test.c
-@@ -1107,6 +1107,25 @@ static void sc8547_direct_test_pps_hold(struct kunit *test)
+@@ -469,22 +469,22 @@ static const struct sc8547_sample main_running = {
+ static void sc8547_direct_test_running_window(struct kunit *test)
+ {
+ 	struct sc8547_sample m = main_running, s = {};
+-	unsigned int disagree = 0;
++	unsigned int disagree = 0, over = 0;
+ 
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	m.vbus_uv = 7899999;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
+-						       &disagree), -ERANGE);
++						       &disagree, &over), -ERANGE);
+ 	m.vbus_uv = 7900000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	m.vbus_uv = 8700000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	m.vbus_uv = 8700001;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
+-						       &disagree), -ERANGE);
++						       &disagree, &over), -ERANGE);
+ 
+ 	/*
+ 	 * The window follows both readings of the battery: its floor the lower,
+@@ -495,16 +495,16 @@ static void sc8547_direct_test_running_window(struct kunit *test)
+ 	m = main_running;
+ 	m.vbat_uv = 3000000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	m.vbat_uv = 4000000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 3000000, 6200000, false, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	m.vbus_uv = 8700001;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 3000000, 6200000, false, false,
+-						       &disagree), -ERANGE);
++						       &disagree, &over), -ERANGE);
+ 	m.vbus_uv = 8000000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 3650000, 6200000, false, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	/*
+ 	 * The end of flight D1: the adapter stepped its output, the bus fell to
+ 	 * 8.415 V, the pump read 4.168 V and the gauge, still carrying the drop
+@@ -514,55 +514,94 @@ static void sc8547_direct_test_running_window(struct kunit *test)
+ 	m.vbat_uv = 4168000;
+ 	m.vbus_uv = 8415000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4270000, 6200000, false, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	m.vbus_uv = 8235999;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4270000, 6200000, false, false,
+-						       &disagree), -ERANGE);
++						       &disagree, &over), -ERANGE);
+ 	m.vbus_uv = 9240000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4270000, 6200000, false, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	m.vbus_uv = 9240001;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4270000, 6200000, false, false,
+-						       &disagree), -ERANGE);
++						       &disagree, &over), -ERANGE);
+ 
+ 	/* A main pump that is not switching fails before anything else. */
+ 	m = main_running;
+ 	m.switching = false;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
+-						       &disagree), -EIO);
++						       &disagree, &over), -EIO);
+ 	m.vbus_uv = 12000000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
+-						       &disagree), -EIO);
++						       &disagree, &over), -EIO);
++}
++
++/* The current and power rules end a session after a run of samples. */
++static int running_over(struct sc8547_sample *m, struct sc8547_sample *s, int vbat_uv,
++			int limit_ua, bool second_on, bool dual, unsigned int *disagree,
++			unsigned int *over)
++{
++	int i, ret = 0;
++
++	for (i = 0; i < SC8547_DIRECT_OVER_SAMPLES && !ret; i++)
++		ret = sc8547_direct_running_ok(m, s, vbat_uv, limit_ua, second_on, dual,
++					       disagree, over);
++	return ret;
+ }
+ 
+ /* Total within limit + 0.3 A, 3.3 A per pump and alone, 60 W. */
+ static void sc8547_direct_test_running_current(struct kunit *test)
+ {
+ 	struct sc8547_sample m = main_running, s = main_running;
+-	unsigned int disagree = 0;
++	unsigned int disagree = 0, over = 0;
++	int i;
++
++	/*
++	 * Four samples in a row: F7a attempt 2 (2026-11-05) read 3.44 A for one
++	 * 52 ms frame at 3.0 A while the pump's output dipped 21 mV; a sample
++	 * within the limit starts the count over.
++	 */
++	m.ibus_ua = 3300001;
++	for (i = 0; i < SC8547_DIRECT_OVER_SAMPLES - 1; i++)
++		KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false,
++							       false, &disagree, &over), 0);
++	KUNIT_EXPECT_EQ(test, over, SC8547_DIRECT_OVER_SAMPLES - 1);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
++						       &disagree, &over), -ERANGE);
++	m.ibus_ua = 3000000;
++	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
++						       &disagree, &over), 0);
++	KUNIT_EXPECT_EQ(test, over, 0);
++	m.ibus_ua = 3300001;
++	for (i = 0; i < SC8547_DIRECT_OVER_SAMPLES - 1; i++)
++		KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false,
++							       false, &disagree, &over), 0);
++	m.ibus_ua = 3000000;
++	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
++						       &disagree, &over), 0);
++	KUNIT_EXPECT_EQ(test, over, 0);
+ 
+ 	m.ibus_ua = 2300000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 2000000, false, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	m.ibus_ua = 2300001;
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 2000000, false, false,
+-						       &disagree), -ERANGE);
++	KUNIT_EXPECT_EQ(test, running_over(&m, &s, 4000000, 2000000, false, false,
++					   &disagree, &over), -ERANGE);
+ 
+ 	/* The main pump alone may carry 3.3 A. */
+ 	m.ibus_ua = 3300000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	m.ibus_ua = 3300001;
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
+-						       &disagree), -ERANGE);
++	KUNIT_EXPECT_EQ(test, running_over(&m, &s, 4000000, 6200000, false, false,
++					   &disagree, &over), -ERANGE);
+ 	/* The main pump's own limit holds with the second one sharing. */
+ 	s.ibus_ua = 1000000;
+ 	m.ibus_ua = 3300000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, true,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	m.ibus_ua = 3300001;
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, true,
+-						       &disagree), -ERANGE);
++	KUNIT_EXPECT_EQ(test, running_over(&m, &s, 4000000, 6200000, true, true,
++					   &disagree, &over), -ERANGE);
+ 	/*
+ 	 * While the second pump is enabled but not yet sharing, each pump is
+ 	 * held to its own maximum and the pair to the limit, not the total to
+@@ -571,38 +610,38 @@ static void sc8547_direct_test_running_current(struct kunit *test)
+ 	m.ibus_ua = 3000000;
+ 	s.ibus_ua = 400000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, true,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	/* With the second pump not enabled, the total is the main's alone. */
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	m.ibus_ua = 3300001;
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
+-						       &disagree), -ERANGE);
++	KUNIT_EXPECT_EQ(test, running_over(&m, &s, 4000000, 6200000, false, false,
++					   &disagree, &over), -ERANGE);
+ 	m.ibus_ua = 3000000;
+ 	/* The second pump is held to 3.3 A as well. */
+ 	s.ibus_ua = 3300000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, true,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	s.ibus_ua = 3300001;
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, true,
+-						       &disagree), -ERANGE);
++	KUNIT_EXPECT_EQ(test, running_over(&m, &s, 4000000, 6200000, true, true,
++					   &disagree, &over), -ERANGE);
+ 	s.ibus_ua = 3200000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, true,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 
+ 	/* 6.5 A at 9.3 V is 60.45 W; at 9.2 V, 59.8 W. */
+ 	m.ibus_ua = 3250000;
+ 	s.ibus_ua = 3250000;
+ 	m.vbus_uv = 9300000;
+ 	s.vbus_uv = 9300000;
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4400000, 6200000, true, true,
+-						       &disagree), -ERANGE);
++	KUNIT_EXPECT_EQ(test, running_over(&m, &s, 4400000, 6200000, true, true,
++					   &disagree, &over), -ERANGE);
+ 	m.vbus_uv = 9200000;
+ 	s.vbus_uv = 9200000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4400000, 6200000, true, true,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 
+ 	/*
+ 	 * A second pump that stopped while sharing is the driver's to see off,
+@@ -611,12 +650,12 @@ static void sc8547_direct_test_running_current(struct kunit *test)
+ 	 */
+ 	s.switching = false;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4400000, 6200000, true, true,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4400000, 6200000, true, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	m.ibus_ua = 3300001;
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4400000, 6200000, true, false,
+-						       &disagree), -ERANGE);
++	KUNIT_EXPECT_EQ(test, running_over(&m, &s, 4400000, 6200000, true, false,
++					   &disagree, &over), -ERANGE);
+ 	m.ibus_ua = 3300000;
+ 
+ 	/* 60.000000 W, 6.25 A at 9.6 V, passes; one more microampere does not. */
+@@ -626,56 +665,56 @@ static void sc8547_direct_test_running_current(struct kunit *test)
+ 	m.vbus_uv = 9600000;
+ 	s.vbus_uv = 9600000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4500000, 6200000, true, true,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	m.ibus_ua = 3125001;
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4500000, 6200000, true, true,
+-						       &disagree), -ERANGE);
++	KUNIT_EXPECT_EQ(test, running_over(&m, &s, 4500000, 6200000, true, true,
++					   &disagree, &over), -ERANGE);
+ }
+ 
+ /* The pumps' VBUS may disagree by 250 mV, and by more only once. */
+ static void sc8547_direct_test_running_disagree(struct kunit *test)
+ {
+ 	struct sc8547_sample m = main_running, s = main_running;
+-	unsigned int disagree = 0;
++	unsigned int disagree = 0, over = 0;
+ 
+ 	m.ibus_ua = 1500000;
+ 	s.ibus_ua = 1500000;
+ 	s.vbus_uv = 8250000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	KUNIT_EXPECT_EQ(test, disagree, 0U);
+ 	s.vbus_uv = 8250001;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	KUNIT_EXPECT_EQ(test, disagree, 1U);
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, false,
+-						       &disagree), -ERANGE);
++						       &disagree, &over), -ERANGE);
+ 	KUNIT_EXPECT_EQ(test, disagree, 2U);
+ 	s.vbus_uv = 7750000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	KUNIT_EXPECT_EQ(test, disagree, 0U);
+ 	/* Either side counts, and a sample in agreement forgives the count. */
+ 	s.vbus_uv = 7749999;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	KUNIT_EXPECT_EQ(test, disagree, 1U);
+ 	s.vbus_uv = 8000000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	KUNIT_EXPECT_EQ(test, disagree, 0U);
+ 	s.vbus_uv = 8250001;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	KUNIT_EXPECT_EQ(test, disagree, 1U);
+ 	s.vbus_uv = 8000000;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	KUNIT_EXPECT_EQ(test, disagree, 0U);
+ 	/* Without the second pump its sample is not consulted. */
+ 	s.vbus_uv = 0;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, false, false,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	KUNIT_EXPECT_EQ(test, disagree, 0U);
+ 
+ 	/*
+@@ -688,10 +727,10 @@ static void sc8547_direct_test_running_disagree(struct kunit *test)
+ 	s.vbus_uv = 8250001;
+ 	disagree = 0;
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, true,
+-						       &disagree), 0);
++						       &disagree, &over), 0);
+ 	KUNIT_EXPECT_EQ(test, disagree, 1U);
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_running_ok(&m, &s, 4000000, 6200000, true, true,
+-						       &disagree), -ERANGE);
++						       &disagree, &over), -ERANGE);
+ 	KUNIT_EXPECT_EQ(test, disagree, 2U);
+ }
+ 
+@@ -1073,20 +1112,37 @@ static void sc8547_direct_test_pps_hold(struct kunit *test)
+ 	int step = 99;
+ 
+ 	/*
+-	 * The voltage law at a 1 A RDO: +40 mV under 0.9 A, nothing to 1.1 A,
+-	 * -40 mV to 1.3 A, over beyond.
++	 * The voltage law around a 3.0 A setpoint with the RDO at 3.3 A: +40 mV
++	 * under 2.5 A, +20 mV under 2.85 A, nothing to 3.15 A, -20 mV over it,
++	 * -40 mV from 3.5 A, over beyond 3.6 A (the RDO + 300 mA).
+ 	 */
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(899999, 1000000, &step), 0);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(2500000, 3000000, 3300000, &step), 0);
+ 	KUNIT_EXPECT_EQ(test, step, 40000);
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(900000, 1000000, &step), 0);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(2500001, 3000000, 3300000, &step), 0);
++	KUNIT_EXPECT_EQ(test, step, 20000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(2849999, 3000000, 3300000, &step), 0);
++	KUNIT_EXPECT_EQ(test, step, 20000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(2850000, 3000000, 3300000, &step), 0);
+ 	KUNIT_EXPECT_EQ(test, step, 0);
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(1100000, 1000000, &step), 0);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(3150000, 3000000, 3300000, &step), 0);
+ 	KUNIT_EXPECT_EQ(test, step, 0);
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(1100001, 1000000, &step), 0);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(3150001, 3000000, 3300000, &step), 0);
++	KUNIT_EXPECT_EQ(test, step, -20000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(3500000, 3000000, 3300000, &step), 0);
+ 	KUNIT_EXPECT_EQ(test, step, -40000);
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(1300000, 1000000, &step), 0);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(3600000, 3000000, 3300000, &step), 0);
+ 	KUNIT_EXPECT_EQ(test, step, -40000);
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(1300001, 1000000, &step), -ERANGE);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_step_uv(3600001, 3000000, 3300000, &step),
++			-ERANGE);
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_over_rdo(1300001, 1000000));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_over_rdo(1300000, 1000000));
++	/* The RDO: 300 mA over the setpoint, within the object and the pumps, on 50 mA. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(3000000, 5000000, true), 3300000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(1500000, 5000000, true), 1800000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(3000000, 3100000, true), 3100000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(5000000, 5000000, false), 5000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(6200000, 7000000, false), 6500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_rdo_ua(2975000, 5000000, true), 3250000);
+ 	/* The request within the floor (2·VBAT + 100 mV) and the cap, which binds last. */
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_request_floor_uv(3950000), 8000000);
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_request_uv(8000000, 40000, 8000000, 9500000),
+@@ -1097,16 +1153,88 @@ static void sc8547_direct_test_pps_hold(struct kunit *test)
+ 			9500000);
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_hold_request_uv(9480000, 40000, 9600000, 9500000),
+ 			9500000);
+-	/* Current limit: four up-steps with under 50 mA of rise. */
+-	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_stalled(3, 10000));
+-	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_stalled(4, 49999));
+-	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_stalled(4, 50000));
++	/* Current limit: 160 mV of up-steps (four of 40, eight of 20) with under 50 mA of rise. */
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_stalled(120000, 10000));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_stalled(140000, 10000));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_stalled(160000, 49999));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_stalled(160000, 50000));
+ 	/* A switching pump carrying under 300 mA. */
+ 	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_pump_idle(299999, true));
+ 	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_pump_idle(300000, true));
  	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_pump_idle(0, false));
  }
  
@@ -138,29 +892,90 @@ index d962ebcd05d6..868495eada4b 100644
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_current_step_ua(3000000, 1500000), -500000);
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_current_step_ua(1550000, 1500000), -50000);
 +	/* The target: the shared arithmetic bounded by the object and the single pump, on 50 mA. */
-+	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(6200000, 5000000, true), 3000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(6200000, 5000000, true), 2500000);
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(6200000, 5000000, false), 5000000);
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(2000000, 5000000, true), 2000000);
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(3000000, 1500000, true), 1500000);
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(1975000, 5000000, true), 1950000);
 +}
 +
++/* The pump's 2:1 window: no climb past 1.0245 x 2 VOUT, down past 1.0265 (the chip: 1.030). */
++static void sc8547_direct_test_pps_window(struct kunit *test)
++{
++	int step;
++
++	/* F7a attempt 4's last switching frame: 8.718 V over 2 x 4.232 V, 1.0300. */
++	step = 20000;
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_window_step(8718000, 4232000, &step));
++	KUNIT_EXPECT_EQ(test, step, -20000);
++	/* Its steady state, 1.0275: comes down too. */
++	step = 0;
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_window_step(8767000, 4266000, &step));
++	KUNIT_EXPECT_EQ(test, step, -20000);
++	/* Already coming down: nothing to change. */
++	step = -20000;
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_window_step(8767000, 4266000, &step));
++	KUNIT_EXPECT_EQ(test, step, -20000);
++	/* 1.0256: holds a climb, leaves a hold and a descent alone. */
++	step = 20000;
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_window_step(8750000, 4266000, &step));
++	KUNIT_EXPECT_EQ(test, step, 0);
++	step = 40000;
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_window_step(8750000, 4266000, &step));
++	KUNIT_EXPECT_EQ(test, step, 0);
++	step = 0;
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_window_step(8750000, 4266000, &step));
++	step = -40000;
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_window_step(8750000, 4266000, &step));
++	KUNIT_EXPECT_EQ(test, step, -40000);
++	/* 2.5 A (1.0234 by the fit) and 1 A (1.0107): the current decides. */
++	step = 20000;
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_window_step(8731000, 4266000, &step));
++	KUNIT_EXPECT_EQ(test, step, 20000);
++	step = 40000;
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_window_step(8330000, 4121000, &step));
++	KUNIT_EXPECT_EQ(test, step, 40000);
++	/* The boundaries, exactly: 1.0245 and 1.0265 of 8.0 V are 8.196 and 8.212 V. */
++	step = 20000;
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_window_step(8196000, 4000000, &step));
++	step = 20000;
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_window_step(8196001, 4000000, &step));
++	KUNIT_EXPECT_EQ(test, step, 0);
++	step = 0;
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_window_step(8212000, 4000000, &step));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_window_step(8212001, 4000000, &step));
++	KUNIT_EXPECT_EQ(test, step, -20000);
++	/* No output reading: the current decides. */
++	step = 20000;
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_window_step(8200001, 0, &step));
++	KUNIT_EXPECT_EQ(test, step, 20000);
++}
++
  static struct kunit_case sc8547_direct_test_cases[] = {
  	KUNIT_CASE(sc8547_direct_test_constants),
  	KUNIT_CASE(sc8547_direct_test_scale),
-@@ -1133,6 +1152,7 @@ static struct kunit_case sc8547_direct_test_cases[] = {
+@@ -1133,6 +1261,8 @@ static struct kunit_case sc8547_direct_test_cases[] = {
  	KUNIT_CASE(sc8547_direct_test_pps_attempts),
  	KUNIT_CASE(sc8547_direct_test_pps_sweep),
  	KUNIT_CASE(sc8547_direct_test_pps_hold),
 +	KUNIT_CASE(sc8547_direct_test_pps_current),
++	KUNIT_CASE(sc8547_direct_test_pps_window),
  	{}
  };
  
 diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
-index f2aa9071bdd1..b9547f510a96 100644
+index f2aa9071bdd1..9ba84dad88a5 100644
 --- a/drivers/power/supply/sc8547_pps.c
 +++ b/drivers/power/supply/sc8547_pps.c
-@@ -67,8 +67,9 @@
+@@ -22,6 +22,7 @@
+ #include <linux/device.h>
+ #include <linux/errno.h>
+ #include <linux/jiffies.h>
++#include <linux/math64.h>
+ #include <linux/minmax.h>
+ #include <linux/mutex.h>
+ #include <linux/power/sc8547.h>
+@@ -67,8 +68,9 @@
  #define SVOOC_PPS_HOLD_MAX_MS	600000
  #define SVOOC_PPS_DELTA_UV	150000
  #define SVOOC_PPS_DELTA_ALT_UV	450000
@@ -172,30 +987,50 @@ index f2aa9071bdd1..b9547f510a96 100644
  /* The only start current this build switches a pump at: the RDO of the entry. */
  #define SVOOC_PPS_SWITCH_UA	SVOOC_PPS_ENTRY_UA
  /* The bench stall of the main pump's samples, at most. */
-@@ -115,6 +116,11 @@
+@@ -109,12 +111,21 @@
+  * @switch_ua: the RDO current the main pump is enabled at after the hold,
+  *	from debugfs; 0 keeps the pumps off (the C1 flights).
+  * @enable: the slow worker is to enable the main pump.
+- * @up_steps: +40 mV steps of the voltage law asked for in a row.
++ * @up_steps: upward steps of the voltage law asked for in a row.
++ * @up_uv: what they asked for in all.
+  * @up_ibus_ua: the input current at the first of them.
+  * @stalled: the source is current-limited at the RDO; the request is held.
   * @idle_polls: polls in a row that found the switching pump under 300 mA.
   * @hold_steps: requests the voltage law changed.
   * @over_ticks: ticks in a row that found the input more than 300 mA over the RDO.
 + * @target_ua: the session's current target, the shared arithmetic bounded by
-+ *	the object and the single pump.
-+ * @arrived: the RDO reached the target once; increases are 100 mA per 3 s now.
++ *	the object and the single pump: the voltage law's setpoint.
++ * @rdo_ua: the RDO for it, 300 mA over, within the object and the pumps.
++ * @arrived: the RDO reached @rdo_ua once; increases are 100 mA per 3 s now.
 + * @ramp_after: when the next increase may be asked for.
 + * @cur_steps: changes of the request current.
++ * @window_steps: polls at which the pump's 2:1 window, not its current, set the step.
++ * @window_said: the window has been reported once this session.
   * @landed_uv: the lift target when the lift landed; the sweep's floor.
   * @bat_at: when @sv->bat was last read by the slow worker.
   * @usb_at: when the supply was last read.
-@@ -188,6 +194,10 @@ struct svooc_pps {
+@@ -183,11 +194,19 @@ struct svooc_pps {
+ 	int switch_ua;
+ 	bool enable;
+ 	unsigned int up_steps;
++	int up_uv;
+ 	int up_ibus_ua;
+ 	bool stalled;
  	unsigned int idle_polls;
  	unsigned int hold_steps;
  	unsigned int over_ticks;
 +	int target_ua;
++	int rdo_ua;
 +	bool arrived;
 +	unsigned long ramp_after;
 +	unsigned int cur_steps;
++	unsigned int window_steps;
++	bool window_said;
  	int landed_uv;
  	unsigned long bat_at;
  	unsigned long usb_at;
-@@ -272,6 +282,14 @@ static int svooc_pps_request(struct sc8547_svooc *sv, int uv)
+@@ -272,6 +291,14 @@ static int svooc_pps_request(struct sc8547_svooc *sv, int uv)
  	return power_supply_set_property(sv->usb, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
  }
  
@@ -210,22 +1045,31 @@ index f2aa9071bdd1..b9547f510a96 100644
  /*
   * The source stays refused, and its attempts counted, until it has been
   * gone for two seconds: a source that resets on every attempt would
-@@ -395,6 +413,9 @@ static int svooc_pps_setup(struct sc8547_svooc *sv)
+@@ -390,11 +417,18 @@ static int svooc_pps_setup(struct sc8547_svooc *sv)
+ 	p->cap_warned = false;
+ 	p->enable = false;
+ 	p->up_steps = 0;
++	p->up_uv = 0;
+ 	p->up_ibus_ua = 0;
+ 	p->stalled = false;
  	p->idle_polls = 0;
  	p->hold_steps = 0;
  	p->over_ticks = 0;
 +	p->target_ua = 0;
++	p->rdo_ua = 0;
 +	p->arrived = false;
 +	p->cur_steps = 0;
++	p->window_steps = 0;
++	p->window_said = false;
  	p->landed_uv = 0;
  	p->usb_online = SVOOC_PPS_FIXED_ONLINE;
  	p->usb_at = jiffies;
-@@ -577,10 +598,10 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -577,10 +611,10 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  		 * second of it, as the shared rule does, and the law's -40 mV band
  		 * answers first at the poll.
  		 */
 -		if (sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->req_ua, &step)) {
-+		if (sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->sent_ua, &step)) {
++		if (sc8547_direct_pps_over_rdo(m->ibus_ua, p->sent_ua)) {
  			if (++p->over_ticks >= SVOOC_PPS_OVER_TICKS) {
  				dev_warn(sv->dev, "PD PPS pump input %d uA over the %d mA RDO by more than 300 mA for %u ticks\n",
 -					 m->ibus_ua, p->req_ua / 1000, p->over_ticks);
@@ -233,22 +1077,25 @@ index f2aa9071bdd1..b9547f510a96 100644
  				return -ERANGE;
  			}
  		} else {
-@@ -636,8 +657,30 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -636,16 +670,55 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  		}
  		if (sv->state != SVOOC_RUNNING)
  			return 0;
 +		/*
 +		 * The current law: the target is the shared arithmetic, bounded by
-+		 * the object and the single pump; the RDO steps toward it by
-+		 * distance, one quantity per write, increases 100 mA per 3 s once
-+		 * it has arrived. While the RDO moves the voltage law waits.
++		 * the object and the single pump; the RDO steps toward the RDO for
++		 * it, 300 mA over, by distance, one quantity per write, increases
++		 * 100 mA per 3 s once it has arrived. While the RDO moves the
++		 * voltage law waits; once it stands, the law regulates the measured
++		 * current to the target, the source's limit a margin above.
 +		 */
 +		p->target_ua = sc8547_direct_pps_target_ua(svooc_target_ua(sv), p->apdo_max_ua,
 +							   true);
++		p->rdo_ua = sc8547_direct_pps_rdo_ua(p->target_ua, p->apdo_max_ua, true);
 +		if (p->req_ua != p->sent_ua)
 +			return 0;
-+		if (p->sent_ua != p->target_ua && p->target_ua >= SC8547_DIRECT_MIN_UA) {
-+			step = sc8547_direct_pps_current_step_ua(p->sent_ua, p->target_ua);
++		if (p->sent_ua != p->rdo_ua && p->target_ua >= SC8547_DIRECT_MIN_UA) {
++			step = sc8547_direct_pps_current_step_ua(p->sent_ua, p->rdo_ua);
 +			if (p->arrived && step > 0) {
 +				if (time_before(now, p->ramp_after))
 +					return 0;
@@ -261,11 +1108,42 @@ index f2aa9071bdd1..b9547f510a96 100644
 +		}
  		/* The voltage law: the request follows the current the pump draws under the RDO. */
 -		if (sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->req_ua, &step))
-+		if (sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->sent_ua, &step))
++		if (sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->target_ua, p->sent_ua, &step))
  			step = -SC8547_DIRECT_PPS_HOLD_STEP_UV;
++		/* The pump's own 2:1 window binds before its comparator does. */
++		if (sc8547_direct_pps_window_step(m->vbus_uv, m->vout_uv, &step)) {
++			p->window_steps++;
++			if (!p->window_said) {
++				s64 permille = div_s64((s64)m->vbus_uv * 1000, 2 * (s64)m->vout_uv);
++
++				p->window_said = true;
++				dev_info(sv->dev,
++					 "PD PPS window %lld/1000 of 2 x vout, %d/%d uV at %d uA: %s\n",
++					 permille, m->vbus_uv, m->vout_uv, m->ibus_ua,
++					 step ? "comes down" : "holds");
++			}
++		}
  		if (step > 0) {
  			if (p->stalled)
-@@ -754,7 +797,8 @@ static void svooc_pps_work(struct work_struct *work)
+ 				return 0;
+ 			if (!p->up_steps)
+ 				p->up_ibus_ua = m->ibus_ua;
+ 			p->up_steps++;
+-			if (sc8547_direct_pps_stalled(p->up_steps, m->ibus_ua - p->up_ibus_ua)) {
++			p->up_uv += step;
++			if (sc8547_direct_pps_stalled(p->up_uv, m->ibus_ua - p->up_ibus_ua)) {
+ 				p->stalled = true;
+ 				dev_info(sv->dev, "PD PPS source current-limited at %d uA: request held at %d mV\n",
+ 					 m->ibus_ua, p->sent_uv / 1000);
+@@ -653,6 +726,7 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+ 			}
+ 		} else {
+ 			p->up_steps = 0;
++			p->up_uv = 0;
+ 			p->stalled = false;
+ 		}
+ 		if (!step)
+@@ -754,7 +828,8 @@ static void svooc_pps_work(struct work_struct *work)
  	enum svooc_state state;
  	bool suspend = false, read_bat = false, read_usb = false, write = false;
  	bool read_regs = false, regs_read = false, enter = false, enable = false;
@@ -275,7 +1153,7 @@ index f2aa9071bdd1..b9547f510a96 100644
  	unsigned int delay = SVOOC_PPS_BAT_MS;
  	int ret = 0, entry;
  
-@@ -782,6 +826,11 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -782,6 +857,11 @@ static void svooc_pps_work(struct work_struct *work)
  			p->nudge = false;
  			p->writing = true;
  			p->write_at = jiffies;
@@ -287,7 +1165,7 @@ index f2aa9071bdd1..b9547f510a96 100644
  		}
  	}
  	mutex_unlock(&sv->lock);
-@@ -810,6 +859,29 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -810,6 +890,30 @@ static void svooc_pps_work(struct work_struct *work)
  			goto stop;
  		mutex_unlock(&sv->lock);
  	}
@@ -300,13 +1178,14 @@ index f2aa9071bdd1..b9547f510a96 100644
 +			p->sent_ua = req_ua;
 +			sv->applied_ua = req_ua;
 +			p->alive_at = jiffies;
-+			if (req_ua == p->target_ua) {
++			if (req_ua == p->rdo_ua) {
 +				p->arrived = true;
 +				p->ramp_after = jiffies +
 +					msecs_to_jiffies(SC8547_DIRECT_PPS_RAMP_MS);
 +			}
-+			dev_info(sv->dev, "PD PPS request %d mA toward %d mA at %d mV\n",
-+				 req_ua / 1000, p->target_ua / 1000, p->sent_uv / 1000);
++			dev_info(sv->dev, "PD PPS request %d mA toward %d mA for %d mA at %d mV\n",
++				 req_ua / 1000, p->rdo_ua / 1000, p->target_ua / 1000,
++				 p->sent_uv / 1000);
 +		}
 +		if (!svooc_pps_session(sv))
 +			goto unlock;
@@ -317,7 +1196,11 @@ index f2aa9071bdd1..b9547f510a96 100644
  
  	if (suspend)
  		ret = svooc_set_input(sv, true);
-@@ -852,6 +924,8 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -849,9 +953,12 @@ static void svooc_pps_work(struct work_struct *work)
+ 		sv->change = false;
+ 		sv->second_held = true;
+ 		p->up_steps = 0;
++		p->up_uv = 0;
  		p->stalled = false;
  		p->idle_polls = 0;
  		p->over_ticks = 0;
@@ -326,7 +1209,7 @@ index f2aa9071bdd1..b9547f510a96 100644
  		dev_info(sv->dev, "PD PPS main pump enabled at %d mV with the RDO at %d mA\n",
  			 p->sent_uv / 1000, p->req_ua / 1000);
  	}
-@@ -1183,14 +1257,27 @@ static int svooc_pps_release(struct sc8547_svooc *sv)
+@@ -1183,14 +1290,27 @@ static int svooc_pps_release(struct sc8547_svooc *sv)
  	return 0;
  }
  
@@ -359,19 +1242,37 @@ index f2aa9071bdd1..b9547f510a96 100644
  }
  
  /* The buck may be seen idle anywhere from 4.5 V to the 9.5 V cap. */
-@@ -1475,4 +1562,7 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
+@@ -1475,4 +1595,7 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
  	seq_printf(s, "pps switch %d uA hold-steps %u up-steps %u stalled %d idle-polls %u over-ticks %u stall %s\n",
  		   p->switch_ua, p->hold_steps, p->up_steps, p->stalled, p->idle_polls, p->over_ticks,
  		   sv->stall_until && time_before(now, sv->stall_until) ? "on" : "off");
-+	seq_printf(s, "pps law target %d uA sent %d uA arrived %d cur-steps %u ramp %s\n",
-+		   p->target_ua, p->sent_ua, p->arrived, p->cur_steps,
++	seq_printf(s, "pps law target %d uA rdo %d uA sent %d uA arrived %d cur-steps %u window-steps %u ramp %s\n",
++		   p->target_ua, p->rdo_ua, p->sent_ua, p->arrived, p->cur_steps, p->window_steps,
 +		   p->arrived && time_before(now, p->ramp_after) ? "waiting" : "open");
  }
 diff --git a/drivers/power/supply/sc8547_svooc.h b/drivers/power/supply/sc8547_svooc.h
-index a952cdd43a07..e172d21b5a58 100644
+index a952cdd43a07..350adf131e4c 100644
 --- a/drivers/power/supply/sc8547_svooc.h
 +++ b/drivers/power/supply/sc8547_svooc.h
-@@ -199,6 +199,7 @@ struct sc8547_svooc {
+@@ -132,6 +132,9 @@ struct sc8547_svooc {
+ 	struct sc8547_sample sample[2];
+ 	struct sc8547_direct_battery bat;
+ 	int therm_mc[SC8547_DIRECT_THERMS];
++	/* When the thermistors were last read, and whether a failed read has been said. */
++	unsigned long therm_at;
++	bool therm_said;
+ 	unsigned long plugged_at;
+ 	unsigned long started;
+ 	unsigned long last_rx;
+@@ -152,6 +155,7 @@ struct sc8547_svooc {
+ 	unsigned int worst_us;
+ 	unsigned int quiet;
+ 	unsigned int disagree;
++	unsigned int over_samples;
+ 	int limit_ua;
+ 	int taper_ua;
+ 	int target_ua;
+@@ -199,6 +203,7 @@ struct sc8547_svooc {
  int svooc_get(struct power_supply *psy, enum power_supply_property prop, int *value);
  int svooc_set_input(struct sc8547_svooc *sv, bool suspend);
  int svooc_read_battery(struct sc8547_svooc *sv, struct sc8547_direct_battery *bat);
@@ -380,10 +1281,50 @@ index a952cdd43a07..e172d21b5a58 100644
  void svooc_stop_locked(struct sc8547_svooc *sv, int error);
  
 diff --git a/drivers/power/supply/sc8547_svooc_core.c b/drivers/power/supply/sc8547_svooc_core.c
-index 075ed874619f..102ff22a0f58 100644
+index 075ed874619f..70f43ef3f313 100644
 --- a/drivers/power/supply/sc8547_svooc_core.c
 +++ b/drivers/power/supply/sc8547_svooc_core.c
-@@ -926,6 +926,14 @@ static int svooc_second(struct sc8547_svooc *sv, int *change)
+@@ -106,6 +106,12 @@
+ #define SVOOC_BUCK_TICK_MS	20
+ /* The adapter's frames come some 45 ms apart; past this it is silent. */
+ #define SVOOC_SAMPLE_MS		100
++/*
++ * A thermistor conversion fails now and then (the PMIC ADC's invalid marker,
++ * once in 24 min of F7a attempt 5, 2026-11-05): the last reading stands this
++ * long before the session ends for want of a fresh one.
++ */
++#define SVOOC_THERM_STALE_MS	3000
+ #define SVOOC_RETRY_MS		10000
+ /*
+  * The adapter asks every 45 ms while charging, with pauses of up to 200 ms
+@@ -800,9 +806,12 @@ static void svooc_start(struct sc8547_svooc *sv)
+ 	sv->target_ua = 0;
+ 	sv->change = false;
+ 	sv->disagree = 0;
++	sv->over_samples = 0;
+ 	sv->discharge_since = 0;
+ 	sv->started = jiffies;
+ 	sv->sampled_at = jiffies - msecs_to_jiffies(SVOOC_SAMPLE_MS);
++	sv->therm_at = jiffies;
++	sv->therm_said = false;
+ 	ret = ops->start(sv);
+ 	if (ret)
+ 		svooc_stop_locked(sv, ret);
+@@ -818,7 +827,12 @@ static int svooc_check_running(struct sc8547_svooc *sv)
+ 
+ 	ret = sc8547_direct_running_ok(&sv->sample[0], &sv->sample[1], sv->bat.uv,
+ 				       sv->limit_ua, sv->second_on, sv->dual,
+-				       &sv->disagree);
++				       &sv->disagree, &sv->over_samples);
++	/* No fault is latched for a pump that stopped on its own: say what it read. */
++	if (ret == -EIO && sv->state == SVOOC_RUNNING)
++		dev_warn(sv->dev, "%s: the main pump stopped switching (status %02x, %d uA at %d uV)\n",
++			 sv->ops->name, sv->sample[0].status, sv->sample[0].ibus_ua,
++			 sv->sample[0].vbus_uv);
+ 	if (ret)
+ 		return ret;
+ 	/*
+@@ -926,6 +940,14 @@ static int svooc_second(struct sc8547_svooc *sv, int *change)
   * adapter is asked through its protocol, one change at a time. Returns 1
   * when the buck should finish, or the protocol's error.
   */
@@ -398,7 +1339,7 @@ index 075ed874619f..102ff22a0f58 100644
  static int svooc_regulate(struct sc8547_svooc *sv)
  {
  	int ua;
-@@ -933,9 +941,7 @@ static int svooc_regulate(struct sc8547_svooc *sv)
+@@ -933,9 +955,7 @@ static int svooc_regulate(struct sc8547_svooc *sv)
  	if (sv->state != SVOOC_RUNNING || (sv->second && !sv->dual &&
  					    sv->applied_ua > SC8547_DIRECT_PUMP_MAX_UA))
  		return 0;
@@ -409,6 +1350,79 @@ index 075ed874619f..102ff22a0f58 100644
  	if (ua < SC8547_DIRECT_MIN_UA)
  		return 1;
  	if (sv->ops->busy(sv))
+@@ -969,6 +989,9 @@ static int svooc_check(struct sc8547_svooc *sv)
+ 	if (sv->bat.health != POWER_SUPPLY_HEALTH_GOOD ||
+ 	    vbat >= SC8547_DIRECT_VBAT_MAX_UV || sv->bat.temp >= SC8547_DIRECT_CELL_MAX_DC)
+ 		return -ERANGE;
++	/* The last good thermistor reading must be recent. */
++	if (time_after(now, sv->therm_at + msecs_to_jiffies(SVOOC_THERM_STALE_MS)))
++		return -ESTALE;
+ 	for (i = 0; i < SC8547_DIRECT_THERMS; i++)
+ 		if (sv->therm_mc[i] >= sc8547_direct_therm_limits[i].hard)
+ 			return -ERANGE;
+@@ -1023,7 +1046,7 @@ static void svooc_tick(struct sc8547_svooc *sv)
+ 	int therm[SC8547_DIRECT_THERMS], usb_ua = 0, usb_uv = 0, online = 0;
+ 	bool read_main, read_bat, read_therm, read_usb, suspend = false, changed;
+ 	bool second_fault = false;
+-	int second = 0;
++	int second = 0, therm_failed = 0;
+ 	enum svooc_state state;
+ 	bool slow;
+ 	int ret;
+@@ -1057,8 +1080,12 @@ static void svooc_tick(struct sc8547_svooc *sv)
+ 	}
+ 	if (!ret && read_bat)
+ 		ret = svooc_read_battery(sv, &bat);
+-	if (!ret && read_therm)
+-		ret = svooc_read_therms(sv, therm);
++	if (!ret && read_therm) {
++		/* A failed conversion keeps the last reading; svooc_check() bounds its age. */
++		therm_failed = svooc_read_therms(sv, therm);
++		if (therm_failed)
++			read_therm = false;
++	}
+ 	if (!ret && read_usb) {
+ 		ret = svooc_get(sv->usb, POWER_SUPPLY_PROP_ONLINE, &online);
+ 		if (!ret)
+@@ -1086,8 +1113,14 @@ static void svooc_tick(struct sc8547_svooc *sv)
+ 	}
+ 	if (read_bat)
+ 		sv->bat = bat;
+-	if (read_therm)
++	if (read_therm) {
+ 		memcpy(sv->therm_mc, therm, sizeof(therm));
++		sv->therm_at = jiffies;
++	} else if (therm_failed && !sv->therm_said) {
++		sv->therm_said = true;
++		dev_warn(sv->dev, "thermistor read failed (%d): keeping the last reading\n",
++			 therm_failed);
++	}
+ 	if (read_usb && !online) {
+ 		ret = -ENOTCONN;
+ 		goto stop;
+diff --git a/include/linux/power/sc8547.h b/include/linux/power/sc8547.h
+index 3230ba9577f5..836ecdb6388a 100644
+--- a/include/linux/power/sc8547.h
++++ b/include/linux/power/sc8547.h
+@@ -19,6 +19,10 @@ struct sc8547;
+  * @temp: die temperature in tenths of a degree Celsius.
+  * @health: POWER_SUPPLY_HEALTH_* for the pump's latched and live faults.
+  * @switching: the converter is switching.
++ * @status: STATUS (0x06) as read for this sample: the comparators and the
++ *	flags, bits 5 and 4 the VBUS low and high comparators of the 2:1 window.
++ *	A pump that stopped switching on its own says why here, where no
++ *	fault is latched.
+  */
+ struct sc8547_sample {
+ 	int ibus_ua;
+@@ -29,6 +33,7 @@ struct sc8547_sample {
+ 	int temp;
+ 	int health;
+ 	bool switching;
++	u8 status;
+ };
+ 
+ /**
 -- 
 2.53.0
 
