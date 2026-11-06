@@ -4775,3 +4775,10 @@ itself at 88 %: no restart, no over-tick, no battery-read message, no pump therm
 marks 0104–0106 flown. What remains for rung Q is C6, the option turned on in the port's config fragment and a kernel to carry
 it (#52, RAM-booted before it is flashed, the SuperVOOC re-test on the OEM charger first), plus three design items: the APDO
 re-read, a fast-down step at the tick for a large excursion, and the second pump's idle ADC reading while held.
+
+Kernel #52 followed the same afternoon: the series through 0106 with the PPS back-end built into the SuperVOOC module
+(`CONFIG_CHARGER_SC8547_PPS=y` in the charging fragment), bundled as boot-52-ff2e3c66 with the initramfs #50 and #51 carry.
+Against the tablet's #50 module tree exactly three modules differ, the sc8547 trio, and the shipped SuperVOOC module is the
+flight module's source built once more. It waits for a RAM boot, then the flash, after the SuperVOOC re-test on the OEM
+charger. The protocols mask still defaults to vooc, so a PD PPS session remains an opt-in; making it automatic is a decision
+on its own, since it means a session nobody is watching every time a PPS source is plugged in.
