@@ -4712,3 +4712,24 @@ tablet's tree are the three sc8547 ones. The flight-only OCP override retires wi
 boot_b, the three modules, and a pmsg write-and-reboot as the no-crash proof that the region persists. Noted in passing: the
 tablet's init_boot_b ramdisk matches none of the host's four initrd files (2,529,580 bytes, sha db86bcb0…); nothing flashes
 init_boot until it is identified.
+
+## 2026-11-05, evening — #50 RAM-booted and flashed; ramoops is in but a software reboot power-cycles DRAM; the reset witness moves to SMEM
+
+`fastboot boot boot-50-a64593c6` at 17:49:24 came up to ssh in 14 s: kernel #50, `ramoops: using 0x300000@0xaffc00000`, pstore
+registered and mounted with the console mirrored into it, the live device tree carrying the ramoops node and the pumps' OCP at
+5.7/5.4 A, the #49 module tree loaded, zero failed units, and every error signature of the boot present in the previous #49
+boot with the same count. `fastboot flash boot_b` at 17:57:24 (2.9 s), `fastboot reboot`, lock-in at 14 s: boot_b a64593c6,
+boot_a 1f11e2c6 untouched, slot b, qbootctl active, zero failed units. The three sc8547 modules then went in from #50's tree
+(the #49 tree backed up on the tablet and under backups/), depmod clean, no module differing from the build. Charging on the
+Anker's 9 V contract afterwards: +1.55 A at 89 %.
+
+The no-crash proof of ramoops failed in an instructive way: a pmsg line written before a clean `systemctl reboot` was gone at
+the next boot, and so was the console zone. The boot chain's power-on status record (SMEM item 403, read by a 40-line flight-only
+module, since HLOS cannot read a gen3 PON's reasons) reads `01 02 80 02 80 00 00 00 00 40 00 …` after that reboot — on the
+PM8998-era bit map, PON_REASON1 HARD_RESET with PS_HOLD as the trigger: the firmware answers the kernel's reboot with a PMIC
+hard reset, which power-cycles DRAM. So pstore will hold a log only after a reset that keeps DRAM (a watchdog bite, a hypervisor
+or TrustZone reset that goes warm), and the first-line witness for the silent resets is now the SMEM record itself, dumped at
+every boot by boot-census.sh together with the bootloader's mode (which reads "reboot" only after a `fastboot reboot`, "normal"
+after both a `systemctl reboot` and the silent resets, so it does not discriminate) and kernel-0. The record's layout is to be
+decoded by differencing boots of known kinds and from the downstream gen3 PON driver. The networkd-wait-online unit failed once
+on this boot (a timeout; it failed on an earlier #49 boot too) — not kernel-related.
