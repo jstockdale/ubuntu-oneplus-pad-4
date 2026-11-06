@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Fri, 6 Nov 2026 10:39:42 -0800
+Subject: [PATCH] power: supply: sc8547: no thermal zone for a pump's die
+
+The power-supply core registers a thermal zone for every supply that
+reports a temperature, and the pump's is its die. The pump's ADC is off
+whenever the pump is not prepared, which is most of the time, so the zone
+only ever logged a failed read at probe and after every swap of the
+module and disabled itself ("Temperature check failed (-61)", "Unable to
+get temperature, disabling!"). Nothing in the system acts on that zone: a
+direct-charging session reads the die through its own sample on every
+tick and derates and stops by it. Register the supply without one.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ drivers/power/supply/sc8547_charger.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/drivers/power/supply/sc8547_charger.c b/drivers/power/supply/sc8547_charger.c
+index d933bf442229..f7a3163b3d62 100644
+--- a/drivers/power/supply/sc8547_charger.c
++++ b/drivers/power/supply/sc8547_charger.c
+@@ -791,6 +791,12 @@ static int sc8547_probe(struct i2c_client *client)
+ 	desc->type = POWER_SUPPLY_TYPE_MAINS;
+ 	desc->properties = sc8547_props;
+ 	desc->num_properties = ARRAY_SIZE(sc8547_props);
++	/*
++	 * No thermal zone for the die: the ADC is off while the pump is not
++	 * prepared, so the zone only ever logged failed reads and disabled
++	 * itself; a session reads the die through the sample and derates by it.
++	 */
++	desc->no_thermal = true;
+ 	desc->get_property = sc8547_get_property;
+ 	cfg.drv_data = cp;
+ 	cfg.fwnode = dev_fwnode(dev);
+-- 
+2.53.0
+

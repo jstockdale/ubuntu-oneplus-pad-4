@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Fri, 6 Nov 2026 10:40:09 -0800
+Subject: [PATCH] power: supply: sc8547_svooc: a failed battery read keeps the
+ last reading
+
+The thermistor read has had this since the PD PPS flights of 2026-11-05
+(the PMIC ADC returned its invalid marker once in 24 minutes and the
+session ended for it): a failed conversion keeps the last reading, said
+once, and the session ends only when no fresh reading has come for three
+seconds. The battery read, the gauge over the firmware's glink, ended a
+session on any error on both paths - the tick that samples it every
+200 ms under SuperVOOC and the PD PPS slow worker that reads it every
+500 ms. Give it the same grace: the last reading stands, the failure is
+said once, and svooc_check() ends the session when the reading is older
+than three seconds, as it does for the thermistors.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ drivers/power/supply/sc8547_pps.c        | 13 ++++++++++--
+ drivers/power/supply/sc8547_svooc.h      |  2 ++
+ drivers/power/supply/sc8547_svooc_core.c | 26 ++++++++++++++++++------
+ 3 files changed, 33 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
+index de38b5dd350c..ac8eb794f850 100644
+--- a/drivers/power/supply/sc8547_pps.c
++++ b/drivers/power/supply/sc8547_pps.c
+@@ -876,6 +876,7 @@ static void svooc_pps_work(struct work_struct *work)
+ 	struct sc8547_status regs;
+ 	enum svooc_state state;
+ 	bool suspend = false, read_bat = false, read_usb = false, write = false;
++	int bat_failed = 0;
+ 	bool read_regs = false, regs_read = false, enter = false, enable = false;
+ 	bool stop_pump = false;
+ 	bool write_ua = false;
+@@ -978,8 +979,12 @@ static void svooc_pps_work(struct work_struct *work)
+ 		ret = svooc_set_input(sv, true);
+ 	if (!ret && read_usb)
+ 		ret = svooc_pps_read_usb(sv, &online, &usb_uv, &usb_ua);
+-	if (!ret && read_bat)
+-		ret = svooc_read_battery(sv, &bat);
++	if (!ret && read_bat) {
++		/* A failed gauge read keeps the last reading; the core bounds its age. */
++		bat_failed = svooc_read_battery(sv, &bat);
++		if (bat_failed)
++			read_bat = false;
++	}
+ 	if (!ret && read_regs) {
+ 		/* Through the pump driver's fault latch; after a fault the bytes still come. */
+ 		ret = sc8547_read_status(sv->main, &regs);
+@@ -1036,6 +1041,10 @@ static void svooc_pps_work(struct work_struct *work)
+ 	if (read_bat) {
+ 		sv->bat = bat;
+ 		p->bat_at = jiffies;
++		sv->bat_at = jiffies;
++	} else if (bat_failed && !sv->bat_said) {
++		sv->bat_said = true;
++		dev_warn(sv->dev, "PD PPS battery read failed (%d): keeping the last reading\n", bat_failed);
+ 	}
+ 	if (read_usb) {
+ 		p->usb_online = online;
+diff --git a/drivers/power/supply/sc8547_svooc.h b/drivers/power/supply/sc8547_svooc.h
+index d61c9ba52a68..af4a0f26c866 100644
+--- a/drivers/power/supply/sc8547_svooc.h
++++ b/drivers/power/supply/sc8547_svooc.h
+@@ -152,6 +152,8 @@ struct sc8547_svooc {
+ 	/* When the thermistors were last read, and whether a failed read has been said. */
+ 	unsigned long therm_at;
+ 	bool therm_said;
++	unsigned long bat_at;
++	bool bat_said;
+ 	unsigned long plugged_at;
+ 	unsigned long started;
+ 	unsigned long last_rx;
+diff --git a/drivers/power/supply/sc8547_svooc_core.c b/drivers/power/supply/sc8547_svooc_core.c
+index 137f76cf182e..b19ecd3c59b8 100644
+--- a/drivers/power/supply/sc8547_svooc_core.c
++++ b/drivers/power/supply/sc8547_svooc_core.c
+@@ -112,6 +112,8 @@
+  * long before the session ends for want of a fresh one.
+  */
+ #define SVOOC_THERM_STALE_MS	3000
++/* The last good battery (gauge) reading must be this recent. */
++#define SVOOC_BAT_STALE_MS	3000
+ #define SVOOC_RETRY_MS		10000
+ /*
+  * The adapter asks every 45 ms while charging, with pauses of up to 200 ms
+@@ -815,6 +817,8 @@ static void svooc_start(struct sc8547_svooc *sv)
+ 	sv->sampled_at = jiffies - msecs_to_jiffies(SVOOC_SAMPLE_MS);
+ 	sv->therm_at = jiffies;
+ 	sv->therm_said = false;
++	sv->bat_at = jiffies;
++	sv->bat_said = false;
+ 	ret = ops->start(sv);
+ 	if (ret)
+ 		svooc_stop_locked(sv, ret);
+@@ -1001,8 +1005,9 @@ static int svooc_check(struct sc8547_svooc *sv)
+ 	if (sv->bat.health != POWER_SUPPLY_HEALTH_GOOD ||
+ 	    vbat >= SC8547_DIRECT_VBAT_MAX_UV || sv->bat.temp >= SC8547_DIRECT_CELL_MAX_DC)
+ 		return -ERANGE;
+-	/* The last good thermistor reading must be recent. */
+-	if (time_after(now, sv->therm_at + msecs_to_jiffies(SVOOC_THERM_STALE_MS)))
++	/* The last good thermistor and battery readings must be recent. */
++	if (time_after(now, sv->therm_at + msecs_to_jiffies(SVOOC_THERM_STALE_MS)) ||
++	    time_after(now, sv->bat_at + msecs_to_jiffies(SVOOC_BAT_STALE_MS)))
+ 		return -ESTALE;
+ 	for (i = 0; i < SC8547_DIRECT_THERMS; i++)
+ 		if (sv->therm_mc[i] >= sc8547_direct_therm_limits[i].hard)
+@@ -1066,7 +1071,7 @@ static void svooc_tick(struct sc8547_svooc *sv)
+ 	int therm[SC8547_DIRECT_THERMS], usb_ua = 0, usb_uv = 0, online = 0;
+ 	bool read_main, read_bat, read_therm, read_usb, suspend = false, changed;
+ 	bool second_fault = false;
+-	int second = 0, therm_failed = 0;
++	int second = 0, therm_failed = 0, bat_failed = 0;
+ 	enum svooc_state state;
+ 	bool slow;
+ 	int ret;
+@@ -1098,8 +1103,12 @@ static void svooc_tick(struct sc8547_svooc *sv)
+ 			ret = 0;
+ 		}
+ 	}
+-	if (!ret && read_bat)
+-		ret = svooc_read_battery(sv, &bat);
++	if (!ret && read_bat) {
++		/* A failed gauge read keeps the last reading; svooc_check() bounds its age. */
++		bat_failed = svooc_read_battery(sv, &bat);
++		if (bat_failed)
++			read_bat = false;
++	}
+ 	if (!ret && read_therm) {
+ 		/* A failed conversion keeps the last reading; svooc_check() bounds its age. */
+ 		therm_failed = svooc_read_therms(sv, therm);
+@@ -1131,8 +1140,13 @@ static void svooc_tick(struct sc8547_svooc *sv)
+ 		sv->second_held = true;
+ 		sv->sample[1] = (struct sc8547_sample){};
+ 	}
+-	if (read_bat)
++	if (read_bat) {
+ 		sv->bat = bat;
++		sv->bat_at = jiffies;
++	} else if (bat_failed && !sv->bat_said) {
++		sv->bat_said = true;
++		dev_warn(sv->dev, "battery read failed (%d): keeping the last reading\n", bat_failed);
++	}
+ 	if (read_therm) {
+ 		memcpy(sv->therm_mc, therm, sizeof(therm));
+ 		sv->therm_at = jiffies;
+-- 
+2.53.0
+
