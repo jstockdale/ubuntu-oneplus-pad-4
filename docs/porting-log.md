@@ -4697,3 +4697,18 @@ binds, the register header and our own research report, by four parallel readers
   The comments and the commit message now say so; the window guard stays as a second ceiling on the input current
   (a ratio is a current through the path's 74 mΩ). Rebuilt modules differ from the flown ones only in debug line
   tables. The C3 message carries revs 5 and 6 and the two passing soaks.
+
+## 2026-11-05, evening — kernel #50 built: the ramoops witness and the pumps' OCP in the device tree
+
+The third silent reset of the day (16:17, the owner present, the Anker attached, the pumps idle) had no witness: no kernel
+message, no shutdown sequence, the charger firmware ordinary to its last second, the APSS watchdog's boot status clear, and a
+kernel that hangs on panic rather than reboot — so not a panic; bootconfig mode "normal", so not a charger-mode cold boot;
+the PON bytes readable from HLOS identical to a clean reboot's. The abrupt boots spend 36–48 s in firmware against 6 s for a
+clean reboot. Patch 0102 gives the kernel the pstore backend its config already had: a 3 MB `ramoops` at the top of this
+unit's DRAM (the bootloader's memory node ends at 0xb_0000_0000; stock keeps a dynamic 2.25 MB `qcom,ramoops` the same
+way). Kernel #50 (101 patches, 946 modules, config identical to #49) built in 55 min and was bundled as boot-50-a64593c6 with
+the same initramfs input as #49; the DTB carries the ramoops node and the 5.7/5.4 A OCP; the only modules differing from the
+tablet's tree are the three sc8547 ones. The flight-only OCP override retires with this kernel. Pending the owner: RAM boot,
+boot_b, the three modules, and a pmsg write-and-reboot as the no-crash proof that the region persists. Noted in passing: the
+tablet's init_boot_b ramdisk matches none of the host's four initrd files (2,529,580 bytes, sha db86bcb0…); nothing flashes
+init_boot until it is identified.
