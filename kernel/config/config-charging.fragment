@@ -3,3 +3,9 @@
 # firmware's log as a bench witness (patches 0069/0070 make it reach the
 # SoCCP channel); a module with no device table, loaded by hand.
 CONFIG_QCOM_PMIC_PDCHARGER_ULOG=m
+
+# C6 of the same rung: the PD PPS back-end of the direct charging driver is
+# built into the SuperVOOC module (a bool under it; flown F7b 2026-11-06).
+# It runs only with "pps" in the driver's debugfs protocols mask, which
+# stays "vooc" by default: a PD PPS session is still opted into.
+CONFIG_CHARGER_SC8547_PPS=y

@@ -4751,3 +4751,27 @@ PS_HOLD outside the kernel's reboot path — watchdog-class or secure-world. A s
 (deep idle, the hypervisor-managed GPU, the display, PCIe, DMA, a secure watchdog) and found that the Fedora port boots with
 clk_ignore_unused pd_ignore_unused regulator_ignore_unused and runs the APSS watchdog; ours disables unused clocks and power
 domains at late init. Soak tests, one variable a night, start tonight.
+
+## 2026-11-06, afternoon — F7b: the second pump joins under PD PPS; C4 and C5 flown, rung Q's code complete
+
+The second pump under PD PPS (0104) flew in five attempts on the Anker between 12:48 and 14:12, each attempt teaching one
+thing. The first found the charger itself: with another device on its second port the Anker advertises a 3.3 A PPS object and
+re-advertises the 5 A one 300 ms after our contract; the session had read the first and bounded the target by it, correctly,
+on the wrong object, so the launcher now waits 30 s after a contract and wants a 4.3 A object, and a re-read of the object on a
+re-advertisement is a design item. The second found that once the RDO had arrived the current law's ramp rule, 100 mA every
+three seconds, governed the join's climb to the pair's RDO, and the join timed out at five seconds; the join now runs the RDO
+ahead at the law's full step. The third found that the core drove the join's preparation only while the join condition held,
+while the paused voltage law let the main pump's current sag under the threshold, so the preparation never advanced; a join
+begun is now driven every tick. The fourth joined — 1.1 s from the join's beginning to the second pump switching — and was
+ended by the bench script's own guard from the single-pump era, which wrote Standard when the second pump switched.
+
+The fifth, attempt 15e from 72 %, is the pass. The join came at 13:33:25, ten seconds after the enable: RDO 4.0 A, the request
+down 60 mV, the second pump sharing from its first sample. The pair ran 27 minutes within 0.18 A of each other, their VBUS
+readings within 30 mV, the sum regulated to the ladder's 3.0 A at ≈ 26 W (at this charge level the ladder bounds the pair; the
+4.0 A dual target belongs to a lower charge level). The 20 Hz register trace has no frame over 3.3 A on either pump; the peaks
+were 2.0 A. The taper stepped the target to 2.0 A at 80 % and 1.5 A at 85 %, the sum fell under the 1.6 A off threshold and
+the core released the second pump at 14:01, the main carried on alone, and after the bench's 1800 s hold the driver finished
+itself at 88 %: no restart, no over-tick, no battery-read message, no pump thermal zone (0105/0106 flew with it). The repo
+marks 0104–0106 flown. What remains for rung Q is C6, the option turned on in the port's config fragment and a kernel to carry
+it (#52, RAM-booted before it is flashed, the SuperVOOC re-test on the OEM charger first), plus three design items: the APDO
+re-read, a fast-down step at the tick for a large excursion, and the second pump's idle ADC reading while held.
