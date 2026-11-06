@@ -4692,3 +4692,8 @@ binds, the register header and our own research report, by four parallel readers
   high-resolution YouTube launched on the tablet; the largest input-current frame 3.38 A, absorbed. Past 85 % the ladder
   and the taper took the target to the 1.5 A minimum and the request reached the 9.5 V cap at 4.46 V — the first flight of
   both, and the cap's first bite.
+- **Rev 6 exported with its comments corrected (16:30):** the C3 code still described the stops as the SC8547D's
+  VBUS comparator ceiling at 1.030 × 2·VOUT; the full fault-latch read of 0100 had shown them to be the input OCP.
+  The comments and the commit message now say so; the window guard stays as a second ceiling on the input current
+  (a ratio is a current through the path's 74 mΩ). Rebuilt modules differ from the flown ones only in debug line
+  tables. The C3 message carries revs 5 and 6 and the two passing soaks.

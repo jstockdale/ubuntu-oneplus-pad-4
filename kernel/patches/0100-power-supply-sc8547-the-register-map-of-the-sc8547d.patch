@@ -36,7 +36,7 @@ Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
  4 files changed, 64 insertions(+), 32 deletions(-)
 
 diff --git a/drivers/power/supply/sc8547_charger.c b/drivers/power/supply/sc8547_charger.c
-index 4284c91dbe32..268dc6298d0c 100644
+index 88a71589e8db..d933bf442229 100644
 --- a/drivers/power/supply/sc8547_charger.c
 +++ b/drivers/power/supply/sc8547_charger.c
 @@ -32,6 +32,7 @@
@@ -156,7 +156,7 @@ index 4284c91dbe32..268dc6298d0c 100644
  		cp->health = health;
  	}
  	if (cp->enabled && sc8547_stop_locked(cp))
-@@ -455,8 +477,9 @@ int sc8547_sample(struct sc8547 *cp, struct sc8547_sample *sample)
+@@ -454,8 +476,9 @@ int sc8547_sample(struct sc8547 *cp, struct sc8547_sample *sample)
  	 */
  	mutex_lock(&cp->lock);
  	ret = cp->prepared ? sc8547_check_locked(cp, &sample->switching, &regs) : -EINVAL;
@@ -167,7 +167,7 @@ index 4284c91dbe32..268dc6298d0c 100644
  	/* Reading the control register services the watchdog. */
  	if (!ret)
  		ret = regmap_read(cp->regmap, SC8547_CONTROL, &control);
-@@ -553,8 +576,8 @@ static irqreturn_t sc8547_irq(int irq, void *data)
+@@ -552,8 +575,8 @@ static irqreturn_t sc8547_irq(int irq, void *data)
  	 */
  	if (!ret && cp->enabled && cp->last.switching && !switching && !cp->stop_said) {
  		cp->stop_said = true;
@@ -178,7 +178,7 @@ index 4284c91dbe32..268dc6298d0c 100644
  	}
  	health ^= cp->health;
  	mutex_unlock(&cp->lock);
-@@ -657,8 +680,7 @@ static int sc8547_parse(struct sc8547 *cp)
+@@ -656,8 +679,7 @@ static int sc8547_parse(struct sc8547 *cp)
  	if (frequency != 500000 && frequency != 600000)
  		return dev_err_probe(dev, -EINVAL, "Invalid switching frequency %u\n",
  				     frequency);
@@ -189,10 +189,10 @@ index 4284c91dbe32..268dc6298d0c 100644
  	return 0;
  }
 diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
-index ca6acf6feda3..66b96157e08a 100644
+index 935be9344d39..ed408681340c 100644
 --- a/drivers/power/supply/sc8547_pps.c
 +++ b/drivers/power/supply/sc8547_pps.c
-@@ -967,9 +967,9 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -980,9 +980,9 @@ static void svooc_pps_work(struct work_struct *work)
  	if (regs_read) {
  		p->regs = regs;
  		p->lifted = true;
@@ -205,7 +205,7 @@ index ca6acf6feda3..66b96157e08a 100644
  	}
  	if (ret)
  		goto stop;
-@@ -1370,8 +1370,9 @@ static int svooc_pps_restart(struct sc8547_svooc *sv)
+@@ -1385,8 +1385,9 @@ static int svooc_pps_restart(struct sc8547_svooc *sv)
  	p->restarts_in_window++;
  	p->restarts++;
  	dev_info(sv->dev,
@@ -244,13 +244,13 @@ index d57e91421fb7..4a3641b7163d 100644
  		return ret;
  	/*
 diff --git a/include/linux/power/sc8547.h b/include/linux/power/sc8547.h
-index 836ecdb6388a..aa95e04e0523 100644
+index 6283aa7301c6..e5952549f35c 100644
 --- a/include/linux/power/sc8547.h
 +++ b/include/linux/power/sc8547.h
 @@ -23,6 +23,8 @@ struct sc8547;
   *	flags, bits 5 and 4 the VBUS low and high comparators of the 2:1 window.
-  *	A pump that stopped switching on its own says why here, where no
-  *	fault is latched.
+  *	A pump that stopped switching with no fault latched shows its window
+  *	here.
 + * @flags: FLAG (0x0f) as read for this sample: the latched protection flags,
 + *	which reading clears.
   */

@@ -3,126 +3,98 @@ From: John Stockdale <jstockdale@gmail.com>
 Date: Thu, 5 Nov 2026 00:19:28 -0800
 Subject: [PATCH] power: supply: sc8547_svooc: regulate the PPS request
 
-With the first switching flown (F6 on the OnePlus Pad 4, 2026-11-05: 60 s at
-the 1 A start current, a cable pull with the pump on, the watchdog trip), let
-the PD PPS session ask for the current the battery, the board and the pumps
-allow, and end when it is done.
+With the first switching flown (F6 on the OnePlus Pad 4, 2026-11-05: 60 s
+at the 1 A start current, a cable pull with the pump on, the watchdog
+trip), let the PD PPS session ask for the current the battery, the board
+and the pumps allow, and end when it is done.
 
-The target is the shared arithmetic, the one the SuperVOOC session regulates
-by: the entry ladder by charge level, the taper from 4.40 V, the thermal
-derate with the cell's cold rows, the 55 W budget at the measured bus, all
-from the policy library; bounded here by the object's maximum current and,
-while one pump carries the session, by the single-pump 3.0 A, and rounded
-down to the source's 50 mA. The RDO's current steps toward it by distance -
-500, 300, 100 or 50 mA per 500 ms poll, down as well as up, since lowering
-the RDO is the normal way to reduce current under PD - one CURRENT_NOW
-write each, the pair re-issued by the supply; once the target has been
-reached, an increase is 100 mA at most and three seconds after the last, as
-the shared ramp does. While the RDO moves the voltage law waits; once it
-stands, the request voltage follows the measured current around the RDO as
-before, so that the source is current-limited at the RDO and the bus sits
-where the pump wants it. The shared regulate still ends the session when
-the arithmetic's target falls under 1.5 A: the taper's last step, 90 %, a
-derate. The over-RDO stop and the voltage law's band follow the current in
-force.
+The target is the shared arithmetic, the one the SuperVOOC session
+regulates by: the entry ladder by charge level, the taper from 4.40 V, the
+thermal derate with the cell's cold rows, the 55 W budget at the measured
+bus, all from the policy library; bounded here by the object's maximum
+current and, while one pump carries the session, by 2.5 A - where the
+factory host keeps each of its two - and rounded down to the source's
+50 mA. The RDO sits 1.0 A over that setpoint, within the object and 4.0 A
+for one pump: the RDO is the source's current limit, and a source in that
+limit folds its voltage toward twice the battery for the length of a load
+step, so the limit is a margin above the operating current, not at it. The
+RDO's current steps toward its value by distance - 500, 300, 100 or 50 mA
+per 500 ms poll, down as well as up, since lowering the RDO is the normal
+way to reduce current under PD - one CURRENT_NOW write each, the pair
+re-issued by the supply; once the target has been reached, an increase is
+100 mA at most and three seconds after the last, as the shared ramp does.
+While the RDO moves the voltage law waits; once it stands, the request
+voltage regulates the measured input current to the setpoint: a band of
+150 mA either side, 20 mV steps within 500 mA of it (a 40 mV step moved
+the current by about 0.5 A at 3 A on this board, and the law hunted
+2.9 <-> 3.1 A on it), 40 mV steps farther away; 160 mV of upward steps
+that raise the current by less than 50 mA mean the source is
+current-limited and the request holds; and the request neither climbs
+past 1.0245 of twice the pump's own output nor stays past 1.0265 -
+through the pump path's 74 mOhm (14 mV + 74 mOhm x IBUS on this board,
+3110 frames) a second ceiling near 2.7-3.0 A on the input current, read
+from the pump's own ADC. The over-RDO stop follows the current in force.
+The shared regulate still ends the session when the arithmetic's target
+falls under 1.5 A: the taper's last step, 90 %, a derate.
 
-The retry policy of the back-end: after 10 s, a lift that ran out of time is
-tried once more; a timeout, a moved or a lost contract up to three times
+The retry policy of the back-end: after 10 s, a lift that ran out of time
+is tried once more; a timeout, a moved or a lost contract up to three times
 while the source stays and is not refused (the attempt counter of the
 previous commit still refuses the third counted attempt); nothing after a
 thermal or window stop, a pump fault or a refusal, and nothing for a start
-that failed before a session ran.
+that failed before a session ran. A lost contract is a bus read lost six
+ticks in a row, 300 ms: a source in current limit folds its voltage for the
+length of a load step (660 mV for one frame, on a 3.26 A spike at a 3.0 A
+RDO), an unplug stays down.
 
-Two things the first two flights of this commit taught (F7a attempts 1 and
-2, 2026-11-05, both at the 3 A target, 25 W at the source):
+Twelve flights of this commit (F7a, 2026-11-05) shaped it:
 
-The shared running check ended a session with -EIO when one sample read the
-main pump not switching, and said nothing else: the pump latches no fault
-when it stops on its own, and its STATUS byte - the VBUS comparators of the
-2:1 window in bits 5 and 4 - had been read and dropped. The sample now keeps
-that byte, and the session says what it read when it stops for it.
+A current rule of the shared running check, 3.3 A per pump, ended a session
+on one sample of 3.44 A inside a 52 ms frame, while the pump's output
+dipped 21 mV: a 2:1 pump answers a sag of its output at once, with twice
+the sag at its input, and the source's current limit only later. The
+current and power rules now want four samples in a row, 200 ms at the
+50 ms tick.
 
-A current rule of the same check, 3.3 A per pump, ended a session on one
-sample of 3.44 A inside a 52 ms frame, while the pump's output dipped 21 mV:
-a 2:1 pump answers a sag of its output at once, with twice the sag at its
-input, and the source's current limit only later. The current and power
-rules now want four samples in a row, 200 ms at the 50 ms tick; the pump's
-own OCP, 3.6 A, guards the spike, as the plan always meant it to.
-
-The third flight (F7a attempt 3) had the witness: the pump stopped on its
-own within a 52 ms frame of an input-current spike to 3.25 A, STATUS 0x12
-once the bus had risen unloaded to the request, no fault latched. Regulated
-to the RDO by voltage, the source was one load spike away from its current
-limit, and either its foldback or the spike's own sag put the pump out of
-its 2:1 window. So the RDO now sits 300 mA over the law's setpoint, within
-the object and the pumps' maximum: the source's limit is a margin above the
-operating current, not at it. The voltage law regulates the measured
-current to the setpoint with a band of 150 mA either side and 20 mV steps
-within 500 mA of it (a 40 mV step moved the current by about 0.5 A at 3 A on
-this board, and the law hunted 2.9 <-> 3.1 A on it); 40 mV steps farther
-away; the over-RDO stop unchanged. The pump driver's interrupt says once,
-when a running pump stops switching, what the comparators read at that
-moment, before the bus has moved on, and the session's own line is kept to
-the running state (the soft start is not a stop).
-
-The fourth flight held the setpoint for two and a half minutes and then
-stopped the same way, and the pump's interrupt read STATUS 0x12 twenty
-milliseconds after the last switching sample: the VBUS-high comparator.
-At every stop the pump's input stood at 1.030 times twice its output; it
-had run for minutes at 1.027. That is the SC8547D's VBUS_IN_RANGE ceiling,
-which the factory driver disables only on its slave pump and which, with
-the pump path's 80 mOhm, puts the single pump's limit near 3.2 A. So one
-pump is asked for 2.5 A at most, where the factory host also keeps each of
-its two, and the voltage law reads the pump's own input and output as well
-as its current: the request does not climb past 1.020 times twice the
-output and comes down past 1.025, whatever the current says.
-
-The fifth flight held the setpoint for twenty-four minutes and ended on
-a thermistor read: the PMIC ADC returned its invalid marker once, and the
-session treated the error as a fault. A failed thermistor conversion now
-keeps the last reading, said once, and the session ends only when no
-fresh reading has come for three seconds. The same flight misread the
-source as current-limited once: the stall rule counted four upward steps,
-and four 20 mV steps ask for 80 mV, which the source follows late; it now
-counts the millivolts asked, 160 of them.
-
-The sixth flight lost the pump 57 s in when the owner opened a settings
-page: the tablet's own load stepped, the pack sagged, the pump's input
-spiked past a 2.8 A RDO from 2.47 A, the source folded its voltage - it
-sent two PD Alert messages, which this firmware does not read - and the
-pump fell through the low side of its window. The RDO's margin over the
-setpoint is 500 mA now: a half-ampere spike at the input stays under the
-source's limit, and a 3.0 A instant still sits inside the pump's window.
-
-The seventh flight settled it: an app launch sagged the pack 105 mV, the
-pump answered with a further ampere at its input, VBUS over twice VOUT
-went from 1.023 to 1.037 and the comparator stopped the converter - as it
-had in four flights before on smaller steps. A 2:1 pump fed from a voltage
-source answers a sag of its output with more current and a higher ratio;
-from a steady 1.023 the ceiling is 30 mV of sag away at any setpoint, and
-no request margin reaches it. So the pump driver disarms the VBUS-in-range
-comparators at prepare (REG 0x3c bit 6), as the factory driver does on its
-slave pump, and reads them as advisory bits only; the 2:1 relation stays
-guarded by PMID2OUT at +500/-100 mV, which the factory host sets too and
-which that spike stayed well inside, by OCP and OVP, and by the session's
-own window referenced to the gauge.
-
-The eighth flight closed the register question: the vendor driver's
-"Disable VBUS_IN_RANGE" bit, written and read back on both pumps, left the
-stop where it was, and a reading of that driver against the device tree
-shows it never writes the bit on a 2:1 session on either pump, never
-disarms or masks the comparators on its main pump, and never starts a
-stopped pump again - its session ends on 5 V. It stays under the
-comparators by budget, 2.5 A per pump at most, and a load step at the
-battery would stop its pump as it stops ours.
+In seven flights the main pump stopped switching within a frame of a load
+step at the output - an app launch sagged the pack 105 mV and the pump
+answered with another ampere at its input - and the session read STATUS
+0x12 once the unloaded bus had risen to the request, the VBUS-high
+comparator, no fault in the bytes it then read. The cause was the pump's
+input OCP at the device tree's 3.6 A, tripping on the instantaneous
+current between the ADC's frames; the latched flag byte said so once it
+was read (the following commit reads the fault latch whole, and the device
+tree takes the vendor's 5.7 A). The ratio of input to twice output at the
+stops, 1.030 and above, was that current through the path's 74 mOhm; the
+request's window against the ratio stays as the second ceiling above.
 
 So a main pump that stopped switching with no fault latched is a soft stop
-here. The session lifts the bus again - the request comes down into the
-lift window, the pump's registers are read, the enable condition checked,
-the pump started - and the voltage law climbs back, the RDO kept; six
-times in ten minutes, then the stop stands. The identify timeout's clock
-restarts with the lift. The window's own stop is the only kind taken this
-way: a latched fault still ends the session.
+here - a stop with no cause on record, as the comparators of the 2:1
+window make without a flag. The session lifts the bus again: the request
+comes down into the lift window, the pump's registers are read, the enable
+condition checked, the pump started, and the voltage law climbs back, the
+RDO kept; six times in ten minutes, then the stop stands. The identify
+timeout's clock restarts with the lift. A latched fault still ends the
+session. The factory driver never starts a stopped pump again; its session
+ends on 5 V. The pump driver's interrupt says once, when a running pump
+stops switching, what it read at that moment, before the bus has moved on;
+the sample keeps the STATUS byte; the session's own line is kept to the
+running state (the soft start is not a stop).
+
+A thermistor read ended a 24-minute session: the PMIC ADC returned its
+invalid marker once, and the session treated the error as a fault. A failed
+conversion now keeps the last reading, said once, and the session ends only
+when no fresh reading has come for three seconds. The same flight misread
+the source as current-limited once, on four 20 mV steps: the stall rule
+counts the millivolts asked, not the steps.
+
+With the OCP where the vendor sets it, two 30-minute soaks at 2.5 A with
+the owner launching applications - a browser, high-resolution video - ran
+to the end without a stop: input frames to 3.38 A absorbed, about 20 W at
+the source; past 85 % the ladder and the taper took the target to the
+1.5 A minimum, and at 4.46 V the request reached the 9.5 V session cap. A
+reboot with the pump switching stopped it, left the contract for 5 V and
+released the input within a quarter of a second.
 
 The pure pieces join the policy library with KUnit: the current law's
 ladder on both sides and at the target, the target's bounds and its
@@ -133,18 +105,18 @@ rules want.
 Signed-off-by: John Stockdale <jstockdale@gmail.com>
 Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
 ---
- drivers/power/supply/sc8547_charger.c         |  43 ++-
+ drivers/power/supply/sc8547_charger.c         |  42 ++-
  drivers/power/supply/sc8547_direct_policy.c   |  22 +-
  drivers/power/supply/sc8547_direct_policy.h   | 215 ++++++++++++--
  .../power/supply/sc8547_direct_policy_test.c  | 270 +++++++++++++-----
- drivers/power/supply/sc8547_pps.c             | 247 ++++++++++++++--
+ drivers/power/supply/sc8547_pps.c             | 249 ++++++++++++++--
  drivers/power/supply/sc8547_svooc.h           |   9 +
  drivers/power/supply/sc8547_svooc_core.c      |  57 +++-
  include/linux/power/sc8547.h                  |   5 +
- 8 files changed, 738 insertions(+), 130 deletions(-)
+ 8 files changed, 739 insertions(+), 130 deletions(-)
 
 diff --git a/drivers/power/supply/sc8547_charger.c b/drivers/power/supply/sc8547_charger.c
-index 221cde6f9e86..4284c91dbe32 100644
+index 221cde6f9e86..88a71589e8db 100644
 --- a/drivers/power/supply/sc8547_charger.c
 +++ b/drivers/power/supply/sc8547_charger.c
 @@ -100,6 +100,8 @@ struct sc8547 {
@@ -165,32 +137,31 @@ index 221cde6f9e86..4284c91dbe32 100644
 -	    (status & (SC8547_STATUS_VBUS_LOW | SC8547_STATUS_VBUS_HIGH)))
 -		return POWER_SUPPLY_HEALTH_OVERVOLTAGE;
 +	/*
-+	 * The VBUS comparators (bits 5 and 4) stop the converter without a
-+	 * fault: a session reads them in the sample's status byte and may start
-+	 * the pump again; the 2:1 relation is guarded by PMID2OUT and the
-+	 * session's own window.
++	 * The VBUS comparators (bits 5 and 4) are advisory: a pump out of its
++	 * 2:1 window stops without a fault, a session reads them in the
++	 * sample's status byte and may start the pump again; the 2:1 relation
++	 * is guarded by PMID2OUT and the session's own window.
 +	 */
  	return POWER_SUPPLY_HEALTH_GOOD;
  }
  
-@@ -312,6 +316,16 @@ EXPORT_SYMBOL_GPL(sc8547_regmap);
+@@ -312,6 +316,15 @@ EXPORT_SYMBOL_GPL(sc8547_regmap);
   */
  int sc8547_prepare(struct sc8547 *cp)
  {
 +	/*
 +	 * PMID2OUT +500/-100 mV guards the 2:1 relation while switching, as the
-+	 * factory host sets it. The VBUS comparators (1.03 x 2 VOUT on this
-+	 * part, STATUS bits 5 and 4) stop the converter on their own whenever a
-+	 * load step at the output raises the ratio - a 2:1 pump fed from a
-+	 * voltage source answers a sag of its output with more input current -
-+	 * and the factory driver's REG 0x3c bit 6 does not disarm them here
-+	 * (F7a attempt 8, 2026-11-05: written and read back, the same stop).
-+	 * Such a stop latches no fault; the session sees it off and restarts it.
++	 * factory host sets it. The VBUS comparators (STATUS bits 5 and 4) stay
++	 * armed, as the factory driver keeps them on a 2:1 session, and are
++	 * read as advisory bits; its REG 0x3c bit 6 is not written here (F7a
++	 * attempt 8, 2026-11-05: written and read back, it changed nothing -
++	 * that day's stops were the input OCP). A pump stopped with no fault
++	 * latched is seen off by the session, which may start it again.
 +	 */
  	static const struct reg_sequence setup[] = {
  		{ SC8547_VAC_OVP, 0x01 },
  		{ SC8547_PMID2OUT, 0x70 },
-@@ -365,6 +379,7 @@ int sc8547_enable(struct sc8547 *cp)
+@@ -365,6 +378,7 @@ int sc8547_enable(struct sc8547 *cp)
  					 SC8547_MODE_WATCHDOG, SC8547_WATCHDOG_1S);
  	if (!ret) {
  		cp->enabled = true;
@@ -198,7 +169,7 @@ index 221cde6f9e86..4284c91dbe32 100644
  		ret = regmap_write(cp->regmap, SC8547_CONTROL,
  				   cp->control | SC8547_CONTROL_EN);
  	}
-@@ -430,6 +445,7 @@ EXPORT_SYMBOL_GPL(sc8547_stop);
+@@ -430,6 +444,7 @@ EXPORT_SYMBOL_GPL(sc8547_stop);
   */
  int sc8547_sample(struct sc8547 *cp, struct sc8547_sample *sample)
  {
@@ -206,7 +177,7 @@ index 221cde6f9e86..4284c91dbe32 100644
  	unsigned int control;
  	int ret;
  
-@@ -438,7 +454,9 @@ int sc8547_sample(struct sc8547 *cp, struct sc8547_sample *sample)
+@@ -438,7 +453,9 @@ int sc8547_sample(struct sc8547 *cp, struct sc8547_sample *sample)
  	 * the adapter waits only a few milliseconds for it.
  	 */
  	mutex_lock(&cp->lock);
@@ -217,7 +188,7 @@ index 221cde6f9e86..4284c91dbe32 100644
  	/* Reading the control register services the watchdog. */
  	if (!ret)
  		ret = regmap_read(cp->regmap, SC8547_CONTROL, &control);
-@@ -517,7 +535,9 @@ EXPORT_SYMBOL_GPL(sc8547_set_phy_handler);
+@@ -517,7 +534,9 @@ EXPORT_SYMBOL_GPL(sc8547_set_phy_handler);
  static irqreturn_t sc8547_irq(int irq, void *data)
  {
  	struct sc8547 *cp = data;
@@ -228,15 +199,15 @@ index 221cde6f9e86..4284c91dbe32 100644
  
  	/* The PHY answers the adapter within milliseconds: it goes first. */
  	mutex_lock(&cp->phy_lock);
-@@ -526,7 +546,16 @@ static irqreturn_t sc8547_irq(int irq, void *data)
+@@ -526,7 +545,16 @@ static irqreturn_t sc8547_irq(int irq, void *data)
  	mutex_unlock(&cp->phy_lock);
  	mutex_lock(&cp->lock);
  	health = cp->health;
 -	sc8547_check_locked(cp, NULL, NULL);
 +	ret = sc8547_check_locked(cp, &switching, &regs);
 +	/*
-+	 * A pump that stops on its own latches no fault, and the comparators of
-+	 * its 2:1 window are live bits: read here, before the bus has moved on.
++	 * A pump that stops on its own may latch no fault, and the comparators
++	 * of its 2:1 window are live bits: read here, before the bus has moved on.
 +	 */
 +	if (!ret && cp->enabled && cp->last.switching && !switching && !cp->stop_said) {
 +		cp->stop_said = true;
@@ -301,10 +272,10 @@ index d6688cb00c2b..222b66ac667f 100644
  	if (second_on && abs(second->vbus_uv - main->vbus_uv) > 250000) {
  		if (++*disagree > 1)
 diff --git a/drivers/power/supply/sc8547_direct_policy.h b/drivers/power/supply/sc8547_direct_policy.h
-index 8a8891b0fc96..7b233e5ee0bc 100644
+index 8a8891b0fc96..37a213ad220a 100644
 --- a/drivers/power/supply/sc8547_direct_policy.h
 +++ b/drivers/power/supply/sc8547_direct_policy.h
-@@ -24,6 +24,13 @@
+@@ -24,6 +24,14 @@
   */
  #define SC8547_DIRECT_SECOND_OFF_UA	1100000
  #define SC8547_DIRECT_SINGLE_UA		3000000
@@ -312,13 +283,14 @@ index 8a8891b0fc96..7b233e5ee0bc 100644
 + * A current or power rule ends a session after this many samples in a row
 + * (200 ms at the 50 ms tick). A 2:1 pump doubles a sag of its output at its
 + * input: F7a attempt 2 (2026-11-05) read 3.44 A for one 52 ms frame while
-+ * VOUT dipped 21 mV at 3.0 A. The pump's own OCP, 3.6 A, is the spike's guard.
++ * VOUT dipped 21 mV at 3.0 A. The pump's own input OCP guards the spike -
++ * set where the vendor sets it (5.7 A); at 3.6 A such spikes tripped it.
 + */
 +#define SC8547_DIRECT_OVER_SAMPLES	4
  /* Hard stops: the cell and the pump die, in tenths of a degree Celsius. */
  #define SC8547_DIRECT_CELL_MAX_DC	440
  #define SC8547_DIRECT_DIE_MAX_DC	700
-@@ -121,22 +128,62 @@ enum sc8547_direct_cold {
+@@ -121,22 +129,60 @@ enum sc8547_direct_cold {
  /*
   * The hold with a pump switching (C2): the source is asked for 1 A through the
   * RDO and the request voltage follows the measured input current, the voltage
@@ -355,19 +327,17 @@ index 8a8891b0fc96..7b233e5ee0bc 100644
 +#define SC8547_DIRECT_PPS_RDO_MARGIN_UA		1000000
 +#define SC8547_DIRECT_PPS_RDO_SINGLE_MAX_UA	4000000
 +/*
-+ * The pump's own 2:1 window: the SC8547D stops switching once its input
-+ * reaches 1.03 times twice its output (F7a, 2026-11-05: four stops at
-+ * 1.0298-1.0300 of 2 x VOUT, minutes of running at 1.0275; its interrupt read
-+ * STATUS 0x12, the VBUS-high comparator, 21 ms after the last switching
-+ * sample). The pump's input runs 14 mV + 74 mOhm x IBUS over twice its output
-+ * on this board (3110 frames of attempts 3 and 4), so the ceiling is near
-+ * 3.2 A for one pump, and 2.5 A sits at 1.0234 with twice the worst transient
-+ * seen (+0.0033 in 150 ms) in hand: under PPS one pump is asked for 2.5 A at
-+ * most - where the factory host keeps each of its two - and against drift
-+ * (a warm path, a cable) the request neither climbs past 1.0245 nor stays
-+ * past 1.0265 of 2 x VOUT, whatever the current says. The factory driver
-+ * disables the window (REG 0x3c bit 6) on its slave pump only; the main pump
-+ * keeps it.
++ * The request against the pump's own 2:1 relation. The pump's input runs
++ * 14 mV + 74 mOhm x IBUS over twice its output on this board (3110 frames of
++ * F7a attempts 3 and 4, 2026-11-05), so a ratio is a current: 1.0245 of
++ * 2 x VOUT is near 2.7 A at 4.4 V out, 1.0265 near 3.0 A. The request neither
++ * climbs past the first nor stays past the second, whatever the current law
++ * says - a second ceiling on the input current, read from the pump's own
++ * ADC. (The stops this was written against, STATUS 0x12 at 1.030 and above
++ * in seven of attempts 1-9, were the pump's input OCP at the device tree's
++ * 3.6 A on the instantaneous current between frames; the ratio was their
++ * correlate.) Under PPS one pump is asked for 2.5 A at most, where the
++ * factory host keeps each of its two.
 + */
 +#define SC8547_DIRECT_PPS_SINGLE_UA		2500000
 +#define SC8547_DIRECT_PPS_WINDOW_HOLD_PERMILLE	10245
@@ -391,7 +361,7 @@ index 8a8891b0fc96..7b233e5ee0bc 100644
  
  enum sc8547_direct_therm {
  	SC8547_DIRECT_USB_CONNECTOR,
-@@ -187,7 +234,7 @@ int sc8547_direct_regulate_target_ua(int limit_ua, int *taper_ua, int vbat_uv,
+@@ -187,7 +233,7 @@ int sc8547_direct_regulate_target_ua(int limit_ua, int *taper_ua, int vbat_uv,
  int sc8547_direct_running_ok(const struct sc8547_sample *main,
  			     const struct sc8547_sample *second, int vbat_uv,
  			     int limit_ua, bool second_on, bool dual,
@@ -400,7 +370,7 @@ index 8a8891b0fc96..7b233e5ee0bc 100644
  bool sc8547_direct_second_join(const struct sc8547_sample *main,
  			       const struct sc8547_sample *second);
  bool sc8547_direct_second_shared(const struct sc8547_sample *main,
-@@ -464,22 +511,38 @@ static inline int sc8547_direct_pps_sweep_uv(int sent_uv, int target_uv)
+@@ -464,22 +510,38 @@ static inline int sc8547_direct_pps_sweep_uv(int sent_uv, int target_uv)
  	return max(sent_uv - SC8547_DIRECT_PPS_SWEEP_UV, target_uv);
  }
  
@@ -447,7 +417,7 @@ index 8a8891b0fc96..7b233e5ee0bc 100644
  	else
  		*step_uv = 0;
  	return 0;
-@@ -513,14 +576,19 @@ static inline int sc8547_direct_pps_hold_request_uv(int sent_uv, int step_uv, in
+@@ -513,14 +575,19 @@ static inline int sc8547_direct_pps_hold_request_uv(int sent_uv, int step_uv, in
  
  /**
   * sc8547_direct_pps_stalled() - the source is current-limited at the RDO
@@ -471,7 +441,7 @@ index 8a8891b0fc96..7b233e5ee0bc 100644
  	       rise_ua < SC8547_DIRECT_PPS_STALL_RISE_UA;
  }
  
-@@ -536,4 +604,105 @@ static inline bool sc8547_direct_pps_pump_idle(int ibus_ua, bool switching)
+@@ -536,4 +603,106 @@ static inline bool sc8547_direct_pps_pump_idle(int ibus_ua, bool switching)
  	return switching && ibus_ua < SC8547_DIRECT_PPS_PUMP_IDLE_UA;
  }
  
@@ -521,14 +491,15 @@ index 8a8891b0fc96..7b233e5ee0bc 100644
 +}
 +
 +/**
-+ * sc8547_direct_pps_window_step() - the pump's 2:1 window, ahead of its comparator
++ * sc8547_direct_pps_window_step() - the request against the pump's 2:1 relation
 + * @vbus_uv: the main pump's input, its own reading
 + * @vout_uv: the main pump's output, its own reading
 + * @step_uv: the voltage law's step, limited here
 + *
 + * The request does not climb once the input is past 1.0245 times twice the
-+ * output and comes down 20 mV per poll past 1.0265, before the chip's own
-+ * ceiling at 1.03 stops the pump (the thresholds in ten-thousandths).
++ * output and comes down 20 mV per poll past 1.0265 (the thresholds in
++ * ten-thousandths): through the pump path's 74 mOhm, a second ceiling near
++ * 2.7-3.0 A on the input current, read from the pump's own ADC.
 + *
 + * Return: true when the window changed the step.
 + */
@@ -578,7 +549,7 @@ index 8a8891b0fc96..7b233e5ee0bc 100644
 +
  #endif
 diff --git a/drivers/power/supply/sc8547_direct_policy_test.c b/drivers/power/supply/sc8547_direct_policy_test.c
-index d962ebcd05d6..8a65c2722cfa 100644
+index d962ebcd05d6..ebd04aa87f4a 100644
 --- a/drivers/power/supply/sc8547_direct_policy_test.c
 +++ b/drivers/power/supply/sc8547_direct_policy_test.c
 @@ -469,22 +469,22 @@ static const struct sc8547_sample main_running = {
@@ -979,7 +950,7 @@ index d962ebcd05d6..8a65c2722cfa 100644
 +	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(1975000, 5000000, true), 1950000);
 +}
 +
-+/* The pump's 2:1 window: no climb past 1.0245 x 2 VOUT, down past 1.0265 (the chip: 1.030). */
++/* The request vs the pump's 2:1 relation: no climb past 1.0245 x 2 VOUT, down past 1.0265. */
 +static void sc8547_direct_test_pps_window(struct kunit *test)
 +{
 +	int step;
@@ -1044,7 +1015,7 @@ index d962ebcd05d6..8a65c2722cfa 100644
  };
  
 diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
-index f2aa9071bdd1..575a8e53e024 100644
+index f2aa9071bdd1..935be9344d39 100644
 --- a/drivers/power/supply/sc8547_pps.c
 +++ b/drivers/power/supply/sc8547_pps.c
 @@ -22,6 +22,7 @@
@@ -1244,7 +1215,7 @@ index f2aa9071bdd1..575a8e53e024 100644
 -		if (sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->req_ua, &step))
 +		if (sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->target_ua, p->sent_ua, &step))
  			step = -SC8547_DIRECT_PPS_HOLD_STEP_UV;
-+		/* The pump's own 2:1 window binds before its comparator does. */
++		/* The request against the pump's 2:1 relation: a ceiling on its input current. */
 +		if (sc8547_direct_pps_window_step(m->vbus_uv, m->vout_uv, &step)) {
 +			p->window_steps++;
 +			if (!p->window_said) {
@@ -1369,7 +1340,7 @@ index f2aa9071bdd1..575a8e53e024 100644
  		dev_info(sv->dev, "PD PPS main pump enabled at %d mV with the RDO at %d mA\n",
  			 p->sent_uv / 1000, p->req_ua / 1000);
  	}
-@@ -1183,14 +1332,75 @@ static int svooc_pps_release(struct sc8547_svooc *sv)
+@@ -1183,14 +1332,77 @@ static int svooc_pps_release(struct sc8547_svooc *sv)
  	return 0;
  }
  
@@ -1399,15 +1370,17 @@ index f2aa9071bdd1..575a8e53e024 100644
 +
 +/*
 + * Under the lock, from the tick: the main pump stopped switching in RUNNING
-+ * with no fault latched - its own VBUS comparators at 1.03 x 2 VOUT, after a
-+ * load step at the output raised the ratio (F7a attempts 1-8, 2026-11-05: a
-+ * 2:1 pump fed from a voltage source answers a sag of its output with more
-+ * input current, and from a steady 1.023 the ceiling is 30 mV of sag away).
-+ * The factory driver neither disarms the comparators nor starts the pump
-+ * again; its session ends on 5 V. Here the session lifts the bus again: the
-+ * request comes down into the lift window, the pump's registers are read,
-+ * the enable condition checked, the pump started and the voltage law climbs
-+ * back, the RDO kept. So many times in a window, then the stop stands.
++ * with no fault latched - a stop with no cause on record, as the comparators
++ * of its 2:1 window (STATUS bits 5 and 4) make without a flag when a load
++ * step at the output or a fold of the source puts the input out of the
++ * window. The factory driver never starts a stopped pump again; its session
++ * ends on 5 V. Here the session lifts the bus again: the request comes down
++ * into the lift window, the pump's registers are read, the enable condition
++ * checked, the pump started and the voltage law climbs back, the RDO kept.
++ * So many times in a window, then the stop stands. (The stops that read so
++ * in F7a attempts 1-9, 2026-11-05, were the input OCP at the device tree's
++ * 3.6 A, tripping between ADC frames at a load step: a latched fault once
++ * the flag byte is read, and the OCP since set where the vendor sets it.)
 + */
 +static int svooc_pps_restart(struct sc8547_svooc *sv)
 +{
@@ -1449,7 +1422,7 @@ index f2aa9071bdd1..575a8e53e024 100644
  }
  
  /* The buck may be seen idle anywhere from 4.5 V to the 9.5 V cap. */
-@@ -1208,6 +1418,7 @@ static const struct svooc_adapter_ops svooc_pps_ops = {
+@@ -1208,6 +1420,7 @@ static const struct svooc_adapter_ops svooc_pps_ops = {
  	.change = svooc_pps_change,
  	.release = svooc_pps_release,
  	.retry = svooc_pps_retry,
@@ -1457,7 +1430,7 @@ index f2aa9071bdd1..575a8e53e024 100644
  };
  
  static ssize_t svooc_pps_protocols_read(struct file *file, char __user *buf, size_t count,
-@@ -1475,4 +1686,8 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
+@@ -1475,4 +1688,8 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
  	seq_printf(s, "pps switch %d uA hold-steps %u up-steps %u stalled %d idle-polls %u over-ticks %u stall %s\n",
  		   p->switch_ua, p->hold_steps, p->up_steps, p->stalled, p->idle_polls, p->over_ticks,
  		   sv->stall_until && time_before(now, sv->stall_until) ? "on" : "off");
@@ -1650,7 +1623,7 @@ index 075ed874619f..d57e91421fb7 100644
  		ret = -ENOTCONN;
  		goto stop;
 diff --git a/include/linux/power/sc8547.h b/include/linux/power/sc8547.h
-index 3230ba9577f5..836ecdb6388a 100644
+index 3230ba9577f5..6283aa7301c6 100644
 --- a/include/linux/power/sc8547.h
 +++ b/include/linux/power/sc8547.h
 @@ -19,6 +19,10 @@ struct sc8547;
@@ -1659,8 +1632,8 @@ index 3230ba9577f5..836ecdb6388a 100644
   * @switching: the converter is switching.
 + * @status: STATUS (0x06) as read for this sample: the comparators and the
 + *	flags, bits 5 and 4 the VBUS low and high comparators of the 2:1 window.
-+ *	A pump that stopped switching on its own says why here, where no
-+ *	fault is latched.
++ *	A pump that stopped switching with no fault latched shows its window
++ *	here.
   */
  struct sc8547_sample {
  	int ibus_ua;
