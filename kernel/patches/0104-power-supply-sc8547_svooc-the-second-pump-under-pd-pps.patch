@@ -1,0 +1,694 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Fri, 6 Nov 2026 10:26:42 -0800
+Subject: [PATCH] power: supply: sc8547_svooc: the second pump under PD PPS
+
+With one pump flown through its laws (F7a on the OnePlus Pad 4, 2026-11-05
+and -06: the current law to a 4.0 A RDO, the voltage law holding 3.0 A at
+the pump's input through the owner's application launches, the restart,
+the taper), let the second pump join the session as it does under
+SuperVOOC, so that a 5 A source charges at the pair's current.
+
+The core's join, share and release machine runs for PD PPS as it does for
+SuperVOOC, with two differences the adapter's operations now carry. The
+thresholds are the adapter's: the factory host opens its second pump at
+1.9 A of the pumps' total input under PPS and closes it at 1.6 A, against
+1.4 and 1.1 A under SuperVOOC, which the shared constants keep. And a
+voltage source needs room made before the pair draws, where a current
+source does not: the second_prepare operation runs the RDO ahead to the
+pair's value first (the source's limit above the pair before the pair
+exists), then brings the request down by half the input's excess over
+twice the output beyond the path's offset - a second path in parallel
+halves the pump path's 74 mOhm, so the pair would draw about twice the
+current at the same bus - 20 mV at least and 200 mV at most, and only when
+that request has landed and settled does the core switch the second pump
+on. The voltage law waits through the join and climbs back once the pair
+shares; a join that does not come together within five seconds leaves one
+pump for the session, as a pair that will not share does already.
+
+The target is bounded by the object less the RDO's margin, so that the
+source's limit stays a margin above the operating current with two pumps
+as with one, and by the pumps carrying it: 3.0 A for one, 5.0 A for the
+pair, 2.5 A each where the factory host keeps them. A source whose object
+would not buy the pair 300 mA over one pump keeps the second pump off for
+the session. The laws regulate the pumps' summed input; the per-pump
+rules, the disagreement rule and the power rule of the shared check
+stand. A bench knob (debugfs "second") holds the second pump for a
+session, read at the main pump's enable.
+
+The pure pieces join the policy library with KUnit: the thresholds as
+parameters, the pair's bounds, the join's worth and its step down.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ drivers/power/supply/sc8547_direct_policy.c   |  16 +-
+ drivers/power/supply/sc8547_direct_policy.h   |  64 ++++++-
+ .../power/supply/sc8547_direct_policy_test.c  |  63 +++++--
+ drivers/power/supply/sc8547_pps.c             | 164 ++++++++++++++++--
+ drivers/power/supply/sc8547_svooc.h           |   9 +
+ drivers/power/supply/sc8547_svooc_core.c      |  14 +-
+ 6 files changed, 286 insertions(+), 44 deletions(-)
+
+diff --git a/drivers/power/supply/sc8547_direct_policy.c b/drivers/power/supply/sc8547_direct_policy.c
+index 4680c1cdff35..e9f67f490f42 100644
+--- a/drivers/power/supply/sc8547_direct_policy.c
++++ b/drivers/power/supply/sc8547_direct_policy.c
+@@ -337,14 +337,15 @@ EXPORT_SYMBOL_GPL(sc8547_direct_running_ok);
+  * sc8547_direct_second_join() - the main pump carries enough to share
+  * @main: the main pump
+  * @second: the second pump, prepared and not yet enabled
++ * @join_ua: the adapter's threshold, see SC8547_DIRECT_SECOND_UA
+  *
+- * Return: true when the main pump carries more than 1.4 A and the two pumps'
+- * VBUS agree within 250 mV.
++ * Return: true when the main pump carries more than @join_ua and the two
++ * pumps' VBUS agree within 250 mV.
+  */
+ bool sc8547_direct_second_join(const struct sc8547_sample *main,
+-			       const struct sc8547_sample *second)
++			       const struct sc8547_sample *second, int join_ua)
+ {
+-	return main->ibus_ua > SC8547_DIRECT_SECOND_UA &&
++	return main->ibus_ua > join_ua &&
+ 	       abs(second->vbus_uv - main->vbus_uv) <= 250000;
+ }
+ EXPORT_SYMBOL_GPL(sc8547_direct_second_join);
+@@ -370,14 +371,15 @@ EXPORT_SYMBOL_GPL(sc8547_direct_second_shared);
+  * sc8547_direct_second_release() - the second pump is no longer needed
+  * @main: the main pump
+  * @second: the second pump
++ * @off_ua: the adapter's threshold, see SC8547_DIRECT_SECOND_OFF_UA
+  *
+- * Return: true when the two carry less than 1.1 A between them, as at the
++ * Return: true when the two carry less than @off_ua between them, as at the
+  * taper; the caller sees it off after this has held for three seconds.
+  */
+ bool sc8547_direct_second_release(const struct sc8547_sample *main,
+-				  const struct sc8547_sample *second)
++				  const struct sc8547_sample *second, int off_ua)
+ {
+-	return main->ibus_ua + second->ibus_ua < SC8547_DIRECT_SECOND_OFF_UA;
++	return main->ibus_ua + second->ibus_ua < off_ua;
+ }
+ EXPORT_SYMBOL_GPL(sc8547_direct_second_release);
+ 
+diff --git a/drivers/power/supply/sc8547_direct_policy.h b/drivers/power/supply/sc8547_direct_policy.h
+index 544985626ba4..1b9e4698a8b1 100644
+--- a/drivers/power/supply/sc8547_direct_policy.h
++++ b/drivers/power/supply/sc8547_direct_policy.h
+@@ -174,6 +174,23 @@ enum sc8547_direct_cold {
+  * is 2.7 A at 4.4 V out, 2.4 A at 3.9 V), and the guard is gone.
+  */
+ #define SC8547_DIRECT_PPS_SINGLE_UA		SC8547_DIRECT_SINGLE_UA
++/*
++ * Two pumps under PD PPS (C4): each where the factory host keeps it in a
++ * 2:1 pair, 2.5 A, so 5.0 A between them; the second opens and closes at
++ * the factory host's PPS thresholds of the pumps' total input (1.9 A on,
++ * 1.6 A off; SuperVOOC keeps its own 1.4/1.1 A), and only when the pair buys
++ * at least 300 mA over one pump under the object. The pump path on this
++ * board runs 14 mV + 74 mOhm x IBUS over twice the output (3110 frames of
++ * F7a attempts 3 and 4, 2026-11-05): a second pump in parallel halves it,
++ * so at the join the request comes down by half the excess, 200 mV at most.
++ */
++#define SC8547_DIRECT_PPS_DUAL_UA		5000000
++#define SC8547_DIRECT_PPS_SECOND_UA		1900000
++#define SC8547_DIRECT_PPS_SECOND_OFF_UA		1600000
++#define SC8547_DIRECT_PPS_JOIN_GAIN_UA		300000
++#define SC8547_DIRECT_PPS_PATH_OFFSET_UV	14000
++#define SC8547_DIRECT_PPS_PATH_MOHM		74
++#define SC8547_DIRECT_PPS_JOIN_DROP_MAX_UV	200000
+ #define SC8547_DIRECT_PPS_FLOOR_MARGIN_UV	100000
+ #define SC8547_DIRECT_PPS_STALL_UV		160000
+ #define SC8547_DIRECT_PPS_STALL_RISE_UA		50000
+@@ -242,11 +259,11 @@ int sc8547_direct_running_ok(const struct sc8547_sample *main,
+ 			     unsigned int over_samples, unsigned int *disagree,
+ 			     unsigned int *over);
+ bool sc8547_direct_second_join(const struct sc8547_sample *main,
+-			       const struct sc8547_sample *second);
++			       const struct sc8547_sample *second, int join_ua);
+ bool sc8547_direct_second_shared(const struct sc8547_sample *main,
+ 				 const struct sc8547_sample *second);
+ bool sc8547_direct_second_release(const struct sc8547_sample *main,
+-				  const struct sc8547_sample *second);
++				  const struct sc8547_sample *second, int off_ua);
+ bool sc8547_direct_pps_apdo_usable(int min_uv, int max_uv, int max_ua);
+ int sc8547_direct_pps_lift_step(int vbus_uv, int target_uv);
+ bool sc8547_direct_pps_release_ok(int online, int vbus_uv);
+@@ -643,17 +660,52 @@ static inline int sc8547_direct_pps_current_step_ua(int sent_ua, int target_ua)
+  * @single: only the main pump carries the session
+  *
+  * Return: the target, rounded down to the source's 50 mA, bounded by the
+- * object and, with one pump, by the plan's single-pump current, 3.0 A.
++ * object less the RDO's margin (the source's limit stays a margin above the
++ * operating current) and by the pumps carrying it: 3.0 A for one, 5.0 A for
++ * the pair.
+  */
+ static inline int sc8547_direct_pps_target_ua(int regulate_ua, int apdo_max_ua, bool single)
+ {
+-	int ua = min(regulate_ua, apdo_max_ua);
++	int ua = min(regulate_ua, apdo_max_ua - SC8547_DIRECT_PPS_RDO_MARGIN_UA);
+ 
+-	if (single)
+-		ua = min(ua, SC8547_DIRECT_PPS_SINGLE_UA);
++	ua = min(ua, single ? SC8547_DIRECT_PPS_SINGLE_UA : SC8547_DIRECT_PPS_DUAL_UA);
+ 	return ua / SC8547_DIRECT_PPS_CURRENT_STEP_UA * SC8547_DIRECT_PPS_CURRENT_STEP_UA;
+ }
+ 
++/**
++ * sc8547_direct_pps_join_worth() - a second pump would buy current from this source
++ * @apdo_max_ua: the object's maximum current
++ *
++ * Return: true when the pair's target under the object exceeds one pump's by
++ * at least 300 mA; else the second pump stays off for the session.
++ */
++static inline bool sc8547_direct_pps_join_worth(int apdo_max_ua)
++{
++	return sc8547_direct_pps_target_ua(SC8547_DIRECT_MAX_UA, apdo_max_ua, false) >=
++	       sc8547_direct_pps_target_ua(SC8547_DIRECT_MAX_UA, apdo_max_ua, true) +
++	       SC8547_DIRECT_PPS_JOIN_GAIN_UA;
++}
++
++/**
++ * sc8547_direct_pps_join_drop_uv() - how far the request comes down for the join
++ * @vbus_uv: the main pump's input, its own reading
++ * @vout_uv: the main pump's output, its own reading
++ *
++ * A second pump in parallel halves the path, so the pair would draw about
++ * twice the current at the same bus: the request comes down by half the
++ * input's excess over twice the output beyond the path's offset, in the
++ * source's 20 mV steps, 20 mV at least and 200 mV at most.
++ *
++ * Return: the drop, in microvolts.
++ */
++static inline int sc8547_direct_pps_join_drop_uv(int vbus_uv, int vout_uv)
++{
++	int drop = (vbus_uv - 2 * vout_uv - SC8547_DIRECT_PPS_PATH_OFFSET_UV) / 2;
++
++	drop = clamp(drop, SC8547_DIRECT_PPS_REQUEST_STEP_UV, SC8547_DIRECT_PPS_JOIN_DROP_MAX_UV);
++	return drop / SC8547_DIRECT_PPS_REQUEST_STEP_UV * SC8547_DIRECT_PPS_REQUEST_STEP_UV;
++}
++
+ /**
+  * sc8547_direct_pps_rdo_ua() - the RDO current for a setpoint
+  * @set_ua: the law's setpoint, see sc8547_direct_pps_target_ua()
+diff --git a/drivers/power/supply/sc8547_direct_policy_test.c b/drivers/power/supply/sc8547_direct_policy_test.c
+index 265963a7ec5d..cf021849e35b 100644
+--- a/drivers/power/supply/sc8547_direct_policy_test.c
++++ b/drivers/power/supply/sc8547_direct_policy_test.c
+@@ -51,6 +51,9 @@ static void sc8547_direct_test_constants(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_SECOND_OFF_UA, 1100000);
+ 	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_SINGLE_UA, 3000000);
+ 	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_SINGLE_UA, 3000000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_DUAL_UA, 5000000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_SECOND_UA, 1900000);
++	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_SECOND_OFF_UA, 1600000);
+ 	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_OVER_SAMPLES, 4);
+ 	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_PPS_OVER_SAMPLES, 20);
+ 	KUNIT_EXPECT_EQ(test, SC8547_DIRECT_CELL_MAX_DC, 440);
+@@ -795,15 +798,15 @@ static void sc8547_direct_test_second(struct kunit *test)
+ 
+ 	s.vbus_uv = 8000000;
+ 	m.ibus_ua = 1400000;
+-	KUNIT_EXPECT_FALSE(test, sc8547_direct_second_join(&m, &s));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_second_join(&m, &s, SC8547_DIRECT_SECOND_UA));
+ 	m.ibus_ua = 1400001;
+-	KUNIT_EXPECT_TRUE(test, sc8547_direct_second_join(&m, &s));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_second_join(&m, &s, SC8547_DIRECT_SECOND_UA));
+ 	s.vbus_uv = 8250000;
+-	KUNIT_EXPECT_TRUE(test, sc8547_direct_second_join(&m, &s));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_second_join(&m, &s, SC8547_DIRECT_SECOND_UA));
+ 	s.vbus_uv = 8250001;
+-	KUNIT_EXPECT_FALSE(test, sc8547_direct_second_join(&m, &s));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_second_join(&m, &s, SC8547_DIRECT_SECOND_UA));
+ 	s.vbus_uv = 7749999;
+-	KUNIT_EXPECT_FALSE(test, sc8547_direct_second_join(&m, &s));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_second_join(&m, &s, SC8547_DIRECT_SECOND_UA));
+ 
+ 	s = main_running;
+ 	m.ibus_ua = 500000;
+@@ -830,14 +833,14 @@ static void sc8547_direct_test_second(struct kunit *test)
+ 	/* The second pump leaves below 1.1 A between the two. */
+ 	m.ibus_ua = 550000;
+ 	s.ibus_ua = 550000;
+-	KUNIT_EXPECT_FALSE(test, sc8547_direct_second_release(&m, &s));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_second_release(&m, &s, SC8547_DIRECT_SECOND_OFF_UA));
+ 	s.ibus_ua = 549999;
+-	KUNIT_EXPECT_TRUE(test, sc8547_direct_second_release(&m, &s));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_second_release(&m, &s, SC8547_DIRECT_SECOND_OFF_UA));
+ 	m.ibus_ua = 1099999;
+ 	s.ibus_ua = 0;
+-	KUNIT_EXPECT_TRUE(test, sc8547_direct_second_release(&m, &s));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_second_release(&m, &s, SC8547_DIRECT_SECOND_OFF_UA));
+ 	m.ibus_ua = 1100000;
+-	KUNIT_EXPECT_FALSE(test, sc8547_direct_second_release(&m, &s));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_second_release(&m, &s, SC8547_DIRECT_SECOND_OFF_UA));
+ }
+ 
+ /* The buck is quiet at 25 mA or less, with VBUS in the adapter's window. */
+@@ -1234,9 +1237,12 @@ static void sc8547_direct_test_pps_current(struct kunit *test)
+ 	/* The target: the shared arithmetic bounded by the object and the single pump, on 50 mA. */
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(6200000, 5000000, true), 3000000);
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(3300000, 5000000, true), 3000000);
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(6200000, 5000000, false), 5000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(6200000, 5000000, false), 4000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(6200000, 7000000, false), 5000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(4500000, 5000000, false), 4000000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(6200000, 3000000, true), 2000000);
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(2000000, 5000000, true), 2000000);
+-	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(3000000, 1500000, true), 1500000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(3000000, 1500000, true), 500000);
+ 	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_target_ua(1975000, 5000000, true), 1950000);
+ }
+ 
+@@ -1287,6 +1293,40 @@ static void sc8547_direct_test_running_over_pps(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, over, 0U);
+ }
+ 
++/* The pair under PD PPS: the adapter's thresholds, the join's worth and its step down. */
++static void sc8547_direct_test_pps_dual(struct kunit *test)
++{
++	struct sc8547_sample m = { .ibus_ua = 1850000, .vbus_uv = 8400000, .switching = true };
++	struct sc8547_sample s = { .vbus_uv = 8300000 };
++
++	/* The factory host's PPS thresholds: on over 1.9 A of the main, off under 1.6 A. */
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_second_join(&m, &s, SC8547_DIRECT_PPS_SECOND_UA));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_second_join(&m, &s, SC8547_DIRECT_SECOND_UA));
++	m.ibus_ua = 1950000;
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_second_join(&m, &s, SC8547_DIRECT_PPS_SECOND_UA));
++	s.vbus_uv = 8100000;
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_second_join(&m, &s, SC8547_DIRECT_PPS_SECOND_UA));
++	m.ibus_ua = 800000;
++	s.ibus_ua = 750000;
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_second_release(&m, &s,
++							     SC8547_DIRECT_PPS_SECOND_OFF_UA));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_second_release(&m, &s, SC8547_DIRECT_SECOND_OFF_UA));
++	s.ibus_ua = 850000;
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_second_release(&m, &s,
++							      SC8547_DIRECT_PPS_SECOND_OFF_UA));
++	/* The join buys 300 mA from a 4.3 A object (3.3 vs 3.0 A), not from 4.25 A or 3 A. */
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_join_worth(5000000));
++	KUNIT_EXPECT_TRUE(test, sc8547_direct_pps_join_worth(4300000));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_join_worth(4250000));
++	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_join_worth(3000000));
++	/* The step down: half the excess over the path's offset, 20 mV steps, 20..200 mV. */
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_join_drop_uv(8865000, 4314000), 100000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_join_drop_uv(8400000, 4190000), 20000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_join_drop_uv(8300000, 4200000), 20000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_join_drop_uv(9500000, 4200000), 200000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_join_drop_uv(8988750, 4310000), 160000);
++}
++
+ static struct kunit_case sc8547_direct_test_cases[] = {
+ 	KUNIT_CASE(sc8547_direct_test_constants),
+ 	KUNIT_CASE(sc8547_direct_test_scale),
+@@ -1301,6 +1341,7 @@ static struct kunit_case sc8547_direct_test_cases[] = {
+ 	KUNIT_CASE(sc8547_direct_test_regulate),
+ 	KUNIT_CASE(sc8547_direct_test_running_window),
+ 	KUNIT_CASE(sc8547_direct_test_running_over_pps),
++	KUNIT_CASE(sc8547_direct_test_pps_dual),
+ 	KUNIT_CASE(sc8547_direct_test_running_current),
+ 	KUNIT_CASE(sc8547_direct_test_running_disagree),
+ 	KUNIT_CASE(sc8547_direct_test_second),
+diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
+index e52cb9ad7655..de38b5dd350c 100644
+--- a/drivers/power/supply/sc8547_pps.c
++++ b/drivers/power/supply/sc8547_pps.c
+@@ -86,6 +86,8 @@
+  * RDO); an unplug stays down. The bus must read lost this many ticks in a row.
+  */
+ #define SVOOC_PPS_LOST_TICKS	6
++/* The second pump's join must come together within this long, else one pump for the session. */
++#define SVOOC_PPS_JOIN_MS	5000
+ 
+ /**
+  * struct svooc_pps - a PD PPS session beside the shared session state
+@@ -139,6 +141,13 @@
+  * @relift: the lift is a restart: no hold, the RDO kept.
+  * @stop_pump: the slow worker is to see the main pump off before the lift.
+  * @lost_ticks: ticks in a row that read the bus lost.
++ * @regulate_ua: the shared arithmetic's target this poll, before the PPS bounds.
++ * @second_allowed: the second pump may join (debugfs "second"; bench).
++ * @joining: the second pump's join is being prepared: the RDO runs ahead to
++ *	the pair's, then the request comes down, then the pump may switch.
++ * @join_since: when the join began.
++ * @join_drop_uv: how far the request came down for the join; 0 until it has.
++ * @joins: joins of the second pump this session.
+  * @landed_uv: the lift target when the lift landed; the sweep's floor.
+  * @bat_at: when @sv->bat was last read by the slow worker.
+  * @usb_at: when the supply was last read.
+@@ -224,6 +233,12 @@ struct svooc_pps {
+ 	bool relift;
+ 	bool stop_pump;
+ 	unsigned int lost_ticks;
++	int regulate_ua;
++	bool second_allowed;
++	bool joining;
++	unsigned long join_since;
++	int join_drop_uv;
++	unsigned int joins;
+ 	int landed_uv;
+ 	unsigned long bat_at;
+ 	unsigned long usb_at;
+@@ -258,6 +273,12 @@ struct svooc_pps {
+ 	unsigned long offline_at;
+ };
+ 
++/* The pumps' input current: the main's, and the second's once it is on. */
++static int svooc_pps_ibus(const struct sc8547_svooc *sv)
++{
++	return sv->sample[0].ibus_ua + (sv->second_on ? sv->sample[1].ibus_ua : 0);
++}
++
+ static const struct svooc_adapter_ops svooc_pps_ops;
+ 
+ /* Under the lock: the slow worker runs only while a PPS session is on. */
+@@ -450,6 +471,10 @@ static int svooc_pps_setup(struct sc8547_svooc *sv)
+ 	p->relift = false;
+ 	p->stop_pump = false;
+ 	p->lost_ticks = 0;
++	p->regulate_ua = 0;
++	p->joining = false;
++	p->join_drop_uv = 0;
++	p->joins = 0;
+ 	p->landed_uv = 0;
+ 	p->usb_online = SVOOC_PPS_FIXED_ONLINE;
+ 	p->usb_at = jiffies;
+@@ -636,10 +661,10 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+ 		 * second of it, as the shared rule does, and the law's -40 mV band
+ 		 * answers first at the poll.
+ 		 */
+-		if (sc8547_direct_pps_over_rdo(m->ibus_ua, p->sent_ua)) {
++		if (sc8547_direct_pps_over_rdo(svooc_pps_ibus(sv), p->sent_ua)) {
+ 			if (++p->over_ticks >= SVOOC_PPS_OVER_TICKS) {
+ 				dev_warn(sv->dev, "PD PPS pump input %d uA over the %d mA RDO by more than 300 mA for %u ticks\n",
+-					 m->ibus_ua, p->sent_ua / 1000, p->over_ticks);
++					 svooc_pps_ibus(sv), p->sent_ua / 1000, p->over_ticks);
+ 				return -ERANGE;
+ 			}
+ 		} else {
+@@ -697,15 +722,22 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+ 			return 0;
+ 		/*
+ 		 * The current law: the target is the shared arithmetic, bounded by
+-		 * the object and the single pump; the RDO steps toward the RDO for
+-		 * it, 1.0 A over, by distance, one quantity per write, increases
+-		 * 100 mA per 3 s once it has arrived. While the RDO moves the
+-		 * voltage law waits; once it stands, the law regulates the measured
+-		 * current to the target, the source's limit a margin above.
++		 * the object less the RDO's margin and by the pumps carrying it -
++		 * one at 3.0 A, the pair at 5.0 A; the RDO steps toward the RDO
++		 * for it, 1.0 A over, by distance, one quantity per write,
++		 * increases 100 mA per 3 s once it has arrived. While the second
++		 * pump joins the RDO runs ahead to the pair's. While the RDO moves
++		 * the voltage law waits; once it stands, the law regulates the
++		 * measured current to the target, the source's limit a margin above.
+ 		 */
+-		p->target_ua = sc8547_direct_pps_target_ua(svooc_target_ua(sv), p->apdo_max_ua,
+-							   true);
+-		p->rdo_ua = sc8547_direct_pps_rdo_ua(p->target_ua, p->apdo_max_ua, true);
++		p->regulate_ua = svooc_target_ua(sv);
++		p->target_ua = sc8547_direct_pps_target_ua(p->regulate_ua, p->apdo_max_ua,
++							   !sv->dual);
++		/* The RDO for the pair while the second pump joins, else for the pumps on. */
++		p->rdo_ua = sc8547_direct_pps_target_ua(p->regulate_ua, p->apdo_max_ua,
++							!(sv->dual || p->joining));
++		p->rdo_ua = sc8547_direct_pps_rdo_ua(p->rdo_ua, p->apdo_max_ua,
++						     !(sv->dual || p->joining));
+ 		if (p->req_ua != p->sent_ua)
+ 			return 0;
+ 		if (p->sent_ua != p->rdo_ua && p->target_ua >= SC8547_DIRECT_MIN_UA) {
+@@ -720,20 +752,25 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+ 			mod_delayed_work(system_highpri_wq, &p->work, 0);
+ 			return 0;
+ 		}
+-		/* The voltage law: the request follows the current the pump draws under the RDO. */
+-		if (sc8547_direct_pps_hold_step_uv(m->ibus_ua, p->target_ua, p->sent_ua, &step))
++		/* While the second pump joins the request waits for the join's own step. */
++		if (p->joining)
++			return 0;
++		/* The voltage law: the request follows the current the pumps draw under the RDO. */
++		if (sc8547_direct_pps_hold_step_uv(svooc_pps_ibus(sv), p->target_ua, p->sent_ua,
++						   &step))
+ 			step = -SC8547_DIRECT_PPS_HOLD_STEP_UV;
+ 		if (step > 0) {
+ 			if (p->stalled)
+ 				return 0;
+ 			if (!p->up_steps)
+-				p->up_ibus_ua = m->ibus_ua;
++				p->up_ibus_ua = svooc_pps_ibus(sv);
+ 			p->up_steps++;
+ 			p->up_uv += step;
+-			if (sc8547_direct_pps_stalled(p->up_uv, m->ibus_ua - p->up_ibus_ua)) {
++			if (sc8547_direct_pps_stalled(p->up_uv,
++						      svooc_pps_ibus(sv) - p->up_ibus_ua)) {
+ 				p->stalled = true;
+ 				dev_info(sv->dev, "PD PPS source current-limited at %d uA: request held at %d mV\n",
+-					 m->ibus_ua, p->sent_uv / 1000);
++					 svooc_pps_ibus(sv), p->sent_uv / 1000);
+ 				return 0;
+ 			}
+ 		} else {
+@@ -948,7 +985,7 @@ static void svooc_pps_work(struct work_struct *work)
+ 		ret = sc8547_read_status(sv->main, &regs);
+ 		regs_read = !ret || ret == -EIO;
+ 	}
+-	/* The main pump on, in the lift window, at the start current; the second stays off. */
++	/* The main pump on, in the lift window, at the start current; the second joins later. */
+ 	if (!ret && enable) {
+ 		ret = sc8547_enable(sv->main);
+ 		if (ret)
+@@ -974,7 +1011,14 @@ static void svooc_pps_work(struct work_struct *work)
+ 		sv->applied_ua = p->req_ua;
+ 		sv->pending_ua = 0;
+ 		sv->change = false;
+-		sv->second_held = true;
++		/* The second pump joins allowed, and worth it under this source. */
++		sv->second_held = !p->second_allowed ||
++				  !sc8547_direct_pps_join_worth(p->apdo_max_ua);
++		if (!p->second_allowed)
++			dev_info(sv->dev, "PD PPS one pump: the second is not allowed\n");
++		else if (sv->second_held)
++			dev_info(sv->dev, "PD PPS one pump: a %d mA object buys the pair under 300 mA\n",
++				 p->apdo_max_ua / 1000);
+ 		p->up_steps = 0;
+ 		p->up_uv = 0;
+ 		p->stalled = false;
+@@ -1387,6 +1431,59 @@ static int svooc_pps_restart(struct sc8547_svooc *sv)
+ 	return 0;
+ }
+ 
++/*
++ * Under the lock, from the tick, while the core would enable the second
++ * pump: a PD PPS source is a voltage source under its RDO, so the pair may
++ * not draw before the RDO stands at the pair's value, and a second path in
++ * parallel halves the pump path's resistance, so the request first comes
++ * down by half the excess the current law had asked for; the voltage law
++ * waits meanwhile and climbs back once the pair is on. 1 while this is in
++ * progress, 0 when the second pump may switch; a join that does not come
++ * together within SVOOC_PPS_JOIN_MS leaves one pump for the session.
++ */
++static int svooc_pps_second_prepare(struct sc8547_svooc *sv)
++{
++	struct svooc_pps *p = sv->pps;
++	const struct sc8547_sample *m = &sv->sample[0];
++	unsigned long now = jiffies;
++
++	if (!p->joining) {
++		p->joining = true;
++		p->join_since = now;
++		p->join_drop_uv = 0;
++		dev_info(sv->dev, "PD PPS second pump: the join begins at %d uA, the RDO ahead to the pair's\n",
++			 m->ibus_ua);
++		return 1;
++	}
++	if (time_after(now, p->join_since + msecs_to_jiffies(SVOOC_PPS_JOIN_MS))) {
++		p->joining = false;
++		sv->second_held = true;
++		dev_warn(sv->dev, "PD PPS second pump: the join did not come together in %d ms: one pump for the session\n",
++			 SVOOC_PPS_JOIN_MS);
++		return 1;
++	}
++	/* The RDO first: the source's limit above the pair before the pair draws. */
++	if (p->req_ua != p->sent_ua || p->sent_ua != p->rdo_ua)
++		return 1;
++	if (!p->join_drop_uv) {
++		p->join_drop_uv = sc8547_direct_pps_join_drop_uv(m->vbus_uv, m->vout_uv);
++		p->req_uv = max(p->sent_uv - p->join_drop_uv,
++				2 * sv->bat.uv + SC8547_DIRECT_PPS_FLOOR_MARGIN_UV);
++		mod_delayed_work(system_highpri_wq, &p->work, 0);
++		return 1;
++	}
++	/* The request has landed and settled: the second pump may switch. */
++	if (p->req_uv != p->sent_uv ||
++	    time_before(now, p->sent_at + msecs_to_jiffies(SVOOC_PPS_SETTLE_MS)))
++		return 1;
++	p->joining = false;
++	p->joins++;
++	dev_info(sv->dev, "PD PPS second pump joins: RDO %d mA, request %d mV (down %d mV), main %d uA at %d uV\n",
++		 p->sent_ua / 1000, p->sent_uv / 1000, p->join_drop_uv / 1000, m->ibus_ua,
++		 m->vbus_uv);
++	return 0;
++}
++
+ /* The buck may be seen idle anywhere from 4.5 V to the 9.5 V cap. */
+ static const struct svooc_adapter_ops svooc_pps_ops = {
+ 	.name = "PD PPS",
+@@ -1394,6 +1491,8 @@ static const struct svooc_adapter_ops svooc_pps_ops = {
+ 	.quiet_max_uv = SC8547_DIRECT_PPS_QUIET_MAX_UV,
+ 	.restore_max_uv = SC8547_DIRECT_PPS_EXIT_UV,
+ 	.pregrant_max_uv = SC8547_DIRECT_RAIL_UV,
++	.second_join_ua = SC8547_DIRECT_PPS_SECOND_UA,
++	.second_off_ua = SC8547_DIRECT_PPS_SECOND_OFF_UA,
+ 	.over_samples = SC8547_DIRECT_PPS_OVER_SAMPLES,
+ 	.slow = true,
+ 	.setup = svooc_pps_setup,
+@@ -1404,6 +1503,7 @@ static const struct svooc_adapter_ops svooc_pps_ops = {
+ 	.release = svooc_pps_release,
+ 	.retry = svooc_pps_retry,
+ 	.restart = svooc_pps_restart,
++	.second_prepare = svooc_pps_second_prepare,
+ };
+ 
+ static ssize_t svooc_pps_protocols_read(struct file *file, char __user *buf, size_t count,
+@@ -1597,6 +1697,31 @@ static int svooc_pps_stall_set(void *data, u64 val)
+ DEFINE_DEBUGFS_ATTRIBUTE(svooc_pps_stall_fops, svooc_pps_stall_get, svooc_pps_stall_set,
+ 			 "%llu\n");
+ 
++static int svooc_pps_second_get(void *data, u64 *val)
++{
++	struct sc8547_svooc *sv = data;
++
++	mutex_lock(&sv->lock);
++	*val = sv->pps->second_allowed;
++	mutex_unlock(&sv->lock);
++	return 0;
++}
++
++/* Bench: whether the second pump may join; read at the main pump's enable. */
++static int svooc_pps_second_set(void *data, u64 val)
++{
++	struct sc8547_svooc *sv = data;
++
++	if (val > 1)
++		return -EINVAL;
++	mutex_lock(&sv->lock);
++	sv->pps->second_allowed = val;
++	mutex_unlock(&sv->lock);
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(svooc_pps_second_fops, svooc_pps_second_get, svooc_pps_second_set,
++			 "%llu\n");
++
+ int svooc_pps_init(struct sc8547_svooc *sv)
+ {
+ 	struct svooc_pps *p;
+@@ -1608,6 +1733,7 @@ int svooc_pps_init(struct sc8547_svooc *sv)
+ 	INIT_DELAYED_WORK(&p->work, svooc_pps_work);
+ 	p->delta_uv = SVOOC_PPS_DELTA_UV;
+ 	p->hold_ms = SVOOC_PPS_HOLD_MS;
++	p->second_allowed = true;
+ 	sv->pps = p;
+ 	return 0;
+ }
+@@ -1626,6 +1752,7 @@ void svooc_pps_debugfs(struct sc8547_svooc *sv)
+ 	debugfs_create_file_unsafe("sweep_uv", 0644, sv->debugfs, sv, &svooc_pps_sweep_fops);
+ 	debugfs_create_file_unsafe("switch_ua", 0644, sv->debugfs, sv, &svooc_pps_switch_fops);
+ 	debugfs_create_file_unsafe("stall_ms", 0644, sv->debugfs, sv, &svooc_pps_stall_fops);
++	debugfs_create_file_unsafe("second", 0644, sv->debugfs, sv, &svooc_pps_second_fops);
+ }
+ 
+ /*
+@@ -1671,7 +1798,8 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
+ 	seq_printf(s, "pps switch %d uA hold-steps %u up-steps %u stalled %d idle-polls %u over-ticks %u stall %s\n",
+ 		   p->switch_ua, p->hold_steps, p->up_steps, p->stalled, p->idle_polls, p->over_ticks,
+ 		   sv->stall_until && time_before(now, sv->stall_until) ? "on" : "off");
+-	seq_printf(s, "pps law target %d uA rdo %d uA sent %d uA arrived %d cur-steps %u restarts %u ramp %s\n",
++	seq_printf(s, "pps law target %d uA rdo %d uA sent %d uA arrived %d cur-steps %u restarts %u dual %d joining %d joins %u ramp %s\n",
+ 		   p->target_ua, p->rdo_ua, p->sent_ua, p->arrived, p->cur_steps, p->restarts,
++		   sv->dual, p->joining, p->joins,
+ 		   p->arrived && time_before(now, p->ramp_after) ? "waiting" : "open");
+ }
+diff --git a/drivers/power/supply/sc8547_svooc.h b/drivers/power/supply/sc8547_svooc.h
+index 03ef540b4970..d61c9ba52a68 100644
+--- a/drivers/power/supply/sc8547_svooc.h
++++ b/drivers/power/supply/sc8547_svooc.h
+@@ -61,6 +61,8 @@ struct sc8547_svooc;
+  * @restore_max_uv: the voltage the adapter is expected back at before the
+  *	input is given back; how @release waits for it is the back-end's.
+  * @pregrant_max_uv: VBUS may not exceed this before the adapter is granted.
++ * @second_join_ua: the main pump's current at which the second pump joins.
++ * @second_off_ua: the pair's total under which the second pump leaves.
+  * @over_samples: samples in a row over a current or the power before the
+  *	session ends: SC8547_DIRECT_OVER_SAMPLES for a current source,
+  *	SC8547_DIRECT_PPS_OVER_SAMPLES for a source that follows the load.
+@@ -88,6 +90,10 @@ struct sc8547_svooc;
+  * @restart: RUNNING, the main pump stopped switching with no fault latched:
+  *	0 when the back-end takes it as a soft stop, lifting the bus and starting
+  *	the pump again within the session; else the stop stands.
++ * @second_prepare: the second pump is about to join: 0 to enable it now, 1
++ *	to wait (a voltage source makes room first: its current limit up, its
++ *	request down), a negative error to end the session. NULL for an adapter
++ *	that is a current source.
+  */
+ struct svooc_adapter_ops {
+ 	const char *name;
+@@ -95,6 +101,8 @@ struct svooc_adapter_ops {
+ 	int quiet_max_uv;
+ 	int restore_max_uv;
+ 	int pregrant_max_uv;
++	int second_join_ua;
++	int second_off_ua;
+ 	unsigned int over_samples;
+ 	bool slow;
+ 	const char *stop_failed;
+@@ -109,6 +117,7 @@ struct svooc_adapter_ops {
+ 	int (*release)(struct sc8547_svooc *sv);
+ 	bool (*retry)(struct sc8547_svooc *sv);
+ 	int (*restart)(struct sc8547_svooc *sv);
++	int (*second_prepare)(struct sc8547_svooc *sv);
+ };
+ 
+ struct sc8547_svooc {
+diff --git a/drivers/power/supply/sc8547_svooc_core.c b/drivers/power/supply/sc8547_svooc_core.c
+index 66071d0877c5..137f76cf182e 100644
+--- a/drivers/power/supply/sc8547_svooc_core.c
++++ b/drivers/power/supply/sc8547_svooc_core.c
+@@ -689,6 +689,8 @@ static const struct svooc_adapter_ops svooc_vooc_ops = {
+ 	.quiet_max_uv = 5500000,
+ 	.restore_max_uv = 5500000,
+ 	.pregrant_max_uv = 5500000,
++	.second_join_ua = SC8547_DIRECT_SECOND_UA,
++	.second_off_ua = SC8547_DIRECT_SECOND_OFF_UA,
+ 	.over_samples = SC8547_DIRECT_OVER_SAMPLES,
+ 	.stop_failed = "cannot stop the VOOC PHY",
+ 	.restore_failed = "cannot release D+/D-",
+@@ -902,7 +904,15 @@ static int svooc_second(struct sc8547_svooc *sv, int *change)
+ 	if (!sv->second || sv->state != SVOOC_RUNNING)
+ 		return 0;
+ 	if (!sv->second_on) {
+-		if (!sv->second_held && sc8547_direct_second_join(m, s)) {
++		if (!sv->second_held &&
++		    sc8547_direct_second_join(m, s, sv->ops->second_join_ua)) {
++			/* A voltage source makes room first: its RDO up, its request down. */
++			if (sv->ops->second_prepare) {
++				int ret = sv->ops->second_prepare(sv);
++
++				if (ret)
++					return ret > 0 ? 0 : ret;
++			}
+ 			sv->second_on = true;
+ 			sv->second_at = jiffies;
+ 			*change = 1;
+@@ -914,7 +924,7 @@ static int svooc_second(struct sc8547_svooc *sv, int *change)
+ 			svooc_second_failed(sv, change);
+ 			return 0;
+ 		}
+-		if (!sc8547_direct_second_release(m, s)) {
++		if (!sc8547_direct_second_release(m, s, sv->ops->second_off_ua)) {
+ 			sv->second_low = 0;
+ 		} else if (++sv->second_low >= SVOOC_SECOND_OFF_TICKS) {
+ 			sv->dual = false;
+-- 
+2.53.0
+
