@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Thu, 5 Nov 2026 20:05:54 -0800
+Subject: [PATCH] usb: gadget: dwc3: make the lavender-trace checkpoints
+ dynamic debug
+
+Two Perpetua commits, commit 54cb478e165c ("usb: add temporary
+checkpoints for lavender gadget binding") and commit cb8162cede57 ("usb:
+dwc3: trace first gadget interrupts and DMA addresses"), print 27 pr_info
+lines along the gadget bind, connect and pull-up paths and for the first
+eight hard and threaded interrupts of the dwc3 event buffer, so that a
+board resetting during the bind would leave the last call boundary in
+pstore. On the OnePlus Pad 4 they fire at every cable attach of a working
+gadget - a dozen lines per plug-in, the interrupt lines among them - and,
+with a pstore console in place, they also take its space from the
+messages a reset would be read by.
+
+Keep them, off: pr_debug under dynamic debug, which this configuration
+has. Whoever needs the checkpoints turns them on without a rebuild:
+
+  echo 'format "lavender-trace" +p' > \
+      /sys/kernel/debug/dynamic_debug/control
+
+or boots with dyndbg='format "lavender-trace" +p'. The interrupt counters
+stay as they were; the cost is one atomic increment per interrupt, as
+before, and no line.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ drivers/usb/dwc3/gadget.c             | 40 +++++++++++++--------------
+ drivers/usb/gadget/configfs.c         | 10 +++----
+ drivers/usb/gadget/function/u_ether.c | 10 +++----
+ drivers/usb/gadget/udc/core.c         | 12 ++++----
+ 4 files changed, 36 insertions(+), 36 deletions(-)
+
+diff --git a/drivers/usb/dwc3/gadget.c b/drivers/usb/dwc3/gadget.c
+index 11241fde4233..c6b97cb37864 100644
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -2824,7 +2824,7 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
+ 
+ 	is_on = !!is_on;
+ 
+-	pr_info("lavender-trace: dwc3 pullup %d begin\n", is_on);
++	pr_debug("lavender-trace: dwc3 pullup %d begin\n", is_on);
+ 	dwc->softconnect = is_on;
+ 
+ 	/*
+@@ -2843,9 +2843,9 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
+ 	 * successful resume, the DWC3 runtime PM resume routine will handle
+ 	 * the run stop sequence, so avoid duplicate operations here.
+ 	 */
+-	pr_info("lavender-trace: dwc3 runtime resume begin\n");
++	pr_debug("lavender-trace: dwc3 runtime resume begin\n");
+ 	ret = pm_runtime_get_sync(dwc->dev);
+-	pr_info("lavender-trace: dwc3 runtime resume returned %d\n", ret);
++	pr_debug("lavender-trace: dwc3 runtime resume returned %d\n", ret);
+ 	if (!ret || ret < 0) {
+ 		pm_runtime_put(dwc->dev);
+ 		if (ret < 0)
+@@ -2866,7 +2866,7 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
+ 		ret = dwc3_gadget_soft_disconnect(dwc);
+ 	else
+ 		ret = dwc3_gadget_soft_connect(dwc);
+-	pr_info("lavender-trace: dwc3 soft connect/disconnect returned %d\n", ret);
++	pr_debug("lavender-trace: dwc3 soft connect/disconnect returned %d\n", ret);
+ 	mutex_unlock(&dwc->connect_mutex);
+ 
+ 	pm_runtime_put(dwc->dev);
+@@ -3051,16 +3051,16 @@ static int dwc3_gadget_start(struct usb_gadget *g,
+ 	int			ret;
+ 	int			irq;
+ 
+-	pr_info("lavender-trace: DMA mask=%#llx limit=%#llx event=%pad len=%u ep0=%pad hwparams0=%#x\n",
+-		(unsigned long long)dma_get_mask(dwc->sysdev),
+-		(unsigned long long)dwc->sysdev->bus_dma_limit,
+-		&dwc->ev_buf->dma, dwc->ev_buf->length,
+-		&dwc->ep0_trb_addr, dwc->hwparams.hwparams0);
++	pr_debug("lavender-trace: DMA mask=%#llx limit=%#llx event=%pad len=%u ep0=%pad hwparams0=%#x\n",
++		 (unsigned long long)dma_get_mask(dwc->sysdev),
++		 (unsigned long long)dwc->sysdev->bus_dma_limit,
++		 &dwc->ev_buf->dma, dwc->ev_buf->length,
++		 &dwc->ep0_trb_addr, dwc->hwparams.hwparams0);
+ 	irq = dwc->irq_gadget;
+-	pr_info("lavender-trace: dwc3 request IRQ %d begin\n", irq);
++	pr_debug("lavender-trace: dwc3 request IRQ %d begin\n", irq);
+ 	ret = request_threaded_irq(irq, dwc3_interrupt, dwc3_thread_interrupt,
+ 			IRQF_SHARED, "dwc3", dwc->ev_buf);
+-	pr_info("lavender-trace: dwc3 request IRQ returned %d\n", ret);
++	pr_debug("lavender-trace: dwc3 request IRQ returned %d\n", ret);
+ 	if (ret) {
+ 		dev_err(dwc->dev, "failed to request irq #%d --> %d\n",
+ 				irq, ret);
+@@ -4676,16 +4676,16 @@ static irqreturn_t dwc3_thread_interrupt(int irq, void *_evt)
+ 	unsigned int n = atomic_inc_return(&seen);
+ 
+ 	if (n <= 8)
+-		pr_info("lavender-trace: IRQ thread entry %u count=%u pos=%u raw=%#x\n",
+-			n, evt->count, evt->lpos,
+-			le32_to_cpup((__le32 *)(evt->cache + evt->lpos)));
++		pr_debug("lavender-trace: IRQ thread entry %u count=%u pos=%u raw=%#x\n",
++			 n, evt->count, evt->lpos,
++			 le32_to_cpup((__le32 *)(evt->cache + evt->lpos)));
+ 	local_bh_disable();
+ 	spin_lock_irqsave(&dwc->lock, flags);
+ 	ret = dwc3_process_event_buf(evt);
+ 	spin_unlock_irqrestore(&dwc->lock, flags);
+ 	local_bh_enable();
+ 	if (n <= 8)
+-		pr_info("lavender-trace: IRQ thread exit %u ret=%u\n", n, ret);
++		pr_debug("lavender-trace: IRQ thread exit %u ret=%u\n", n, ret);
+ 
+ 	return ret;
+ }
+@@ -4772,12 +4772,12 @@ static irqreturn_t dwc3_interrupt(int irq, void *_evt)
+ 	irqreturn_t ret;
+ 
+ 	if (n <= 8)
+-		pr_info("lavender-trace: IRQ %d entry %u flags=%#x\n",
+-			irq, n, evt->flags);
++		pr_debug("lavender-trace: IRQ %d entry %u flags=%#x\n",
++			 irq, n, evt->flags);
+ 	ret = dwc3_check_event_buf(evt);
+ 	if (n <= 8)
+-		pr_info("lavender-trace: IRQ %d exit %u ret=%u count=%u\n",
+-			irq, n, ret, evt->count);
++		pr_debug("lavender-trace: IRQ %d exit %u ret=%u count=%u\n",
++			 irq, n, ret, evt->count);
+ 	return ret;
+ }
+ 
+@@ -4846,7 +4846,7 @@ static void dwc3_err_recovery_work(struct work_struct *work)
+ 			goto err_unrecoverable;
+ 
+ 		ret = dwc3_gadget_soft_connect(dwc);
+-	pr_info("lavender-trace: dwc3 soft connect/disconnect returned %d\n", ret);
++	pr_debug("lavender-trace: dwc3 soft connect/disconnect returned %d\n", ret);
+ 		if (ret)
+ 			goto err_unrecoverable;
+ 	}
+diff --git a/drivers/usb/gadget/configfs.c b/drivers/usb/gadget/configfs.c
+index 4b5ecab89b2f..00963f2712a6 100644
+--- a/drivers/usb/gadget/configfs.c
++++ b/drivers/usb/gadget/configfs.c
+@@ -1698,9 +1698,9 @@ static int configfs_composite_bind(struct usb_gadget *gadget,
+ 	gi->unbind = 0;
+ 	cdev->gadget = gadget;
+ 	set_gadget_data(gadget, cdev);
+-	pr_info("lavender-trace: composite prepare begin\n");
++	pr_debug("lavender-trace: composite prepare begin\n");
+ 	ret = composite_dev_prepare(composite, cdev);
+-	pr_info("lavender-trace: composite prepare returned %d\n", ret);
++	pr_debug("lavender-trace: composite prepare returned %d\n", ret);
+ 	if (ret)
+ 		return ret;
+ 	/* and now the gadget bind */
+@@ -1801,10 +1801,10 @@ static int configfs_composite_bind(struct usb_gadget *gadget,
+ 
+ 		list_for_each_entry_safe(f, tmp, &cfg->func_list, list) {
+ 			list_del(&f->list);
+-			pr_info("lavender-trace: function %s bind begin\n", f->name);
++			pr_debug("lavender-trace: function %s bind begin\n", f->name);
+ 			ret = usb_add_function(c, f);
+-			pr_info("lavender-trace: function %s bind returned %d\n",
+-				f->name, ret);
++			pr_debug("lavender-trace: function %s bind returned %d\n",
++				 f->name, ret);
+ 			if (ret) {
+ 				list_add(&f->list, &cfg->func_list);
+ 				goto err_purge_funcs;
+diff --git a/drivers/usb/gadget/function/u_ether.c b/drivers/usb/gadget/function/u_ether.c
+index d40367ddcebc..c9f6d168729e 100644
+--- a/drivers/usb/gadget/function/u_ether.c
++++ b/drivers/usb/gadget/function/u_ether.c
+@@ -793,9 +793,9 @@ struct eth_dev *gether_setup_name(struct usb_gadget *g,
+ 	SET_NETDEV_DEV(net, &g->dev);
+ 	SET_NETDEV_DEVTYPE(net, &gadget_type);
+ 
+-	pr_info("lavender-trace: register netdev begin\n");
++	pr_debug("lavender-trace: register netdev begin\n");
+ 	status = register_netdev(net);
+-	pr_info("lavender-trace: register netdev returned %d\n", status);
++	pr_debug("lavender-trace: register netdev returned %d\n", status);
+ 	if (status < 0) {
+ 		dev_dbg(&g->dev, "register_netdev failed, %d\n", status);
+ 		free_netdev(net);
+@@ -872,16 +872,16 @@ int gether_register_netdev(struct net_device *net)
+ 
+ 	eth_hw_addr_set(net, dev->dev_mac);
+ 
+-	pr_info("lavender-trace: register netdev begin\n");
++	pr_debug("lavender-trace: register netdev begin\n");
+ 	status = register_netdev(net);
+-	pr_info("lavender-trace: register netdev returned %d\n", status);
++	pr_debug("lavender-trace: register netdev returned %d\n", status);
+ 	if (status < 0) {
+ 		dev_dbg(&g->dev, "register_netdev failed, %d\n", status);
+ 		return status;
+ 	} else {
+ 		INFO(dev, "HOST MAC %pM\n", dev->host_mac);
+ 		INFO(dev, "MAC %pM\n", dev->dev_mac);
+-		pr_info("lavender-trace: netdev MAC logs complete\n");
++		pr_debug("lavender-trace: netdev MAC logs complete\n");
+ 
+ 		/* two kinds of host-initiated state changes:
+ 		 *  - iff DATA transfer is active, carrier is "on"
+diff --git a/drivers/usb/gadget/udc/core.c b/drivers/usb/gadget/udc/core.c
+index 1baadbe649b7..1779add0823e 100644
+--- a/drivers/usb/gadget/udc/core.c
++++ b/drivers/usb/gadget/udc/core.c
+@@ -1659,25 +1659,25 @@ static int gadget_bind_driver(struct device *dev)
+ 
+ 	usb_gadget_udc_set_speed(udc, driver->max_speed);
+ 
+-	pr_info("lavender-trace: gadget driver bind begin\n");
++	pr_debug("lavender-trace: gadget driver bind begin\n");
+ 	ret = driver->bind(udc->gadget, driver);
+-	pr_info("lavender-trace: gadget driver bind returned %d\n", ret);
++	pr_debug("lavender-trace: gadget driver bind returned %d\n", ret);
+ 	if (ret)
+ 		goto err_bind;
+ 
+ 	mutex_lock(&udc->connect_lock);
+-	pr_info("lavender-trace: UDC hardware start begin\n");
++	pr_debug("lavender-trace: UDC hardware start begin\n");
+ 	ret = usb_gadget_udc_start_locked(udc);
+-	pr_info("lavender-trace: UDC hardware start returned %d\n", ret);
++	pr_debug("lavender-trace: UDC hardware start returned %d\n", ret);
+ 	if (ret) {
+ 		mutex_unlock(&udc->connect_lock);
+ 		goto err_start;
+ 	}
+ 	usb_gadget_enable_async_callbacks(udc);
+ 	udc->allow_connect = true;
+-	pr_info("lavender-trace: UDC connect begin\n");
++	pr_debug("lavender-trace: UDC connect begin\n");
+ 	ret = usb_udc_connect_control_locked(udc);
+-	pr_info("lavender-trace: UDC connect returned %d\n", ret);
++	pr_debug("lavender-trace: UDC connect returned %d\n", ret);
+ 	if (ret)
+ 		goto err_connect_control;
+ 
+-- 
+2.53.0
+
