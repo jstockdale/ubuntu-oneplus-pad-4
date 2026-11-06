@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Thu, 5 Nov 2026 16:44:59 -0800
+Subject: [PATCH] arm64: dts: qcom: kaanapali-oneplus-iceland: a ramoops region
+ in high DRAM
+
+Three times on 2026-11-05 the tablet reset with no word from the kernel:
+the journal ends mid-minute with no shutdown sequence, the charger
+firmware's log is ordinary to its last second, the APSS watchdog did not
+bite (WDIOC_GETBOOTSTATUS reads 0), and with panic set to hang a kernel
+panic could not have rebooted it. The PMIC's power-on reasons are not
+readable from HLOS on this PMIC generation, the bootloader passes no
+boot reason, and /sys/fs/pstore is empty: the kernel has PSTORE_RAM but
+no backend, since the device tree names no ramoops region.
+
+Give it one. The factory device tree carries a 2.25 MB region for its
+own qcom,ramoops, allocated top-down above 4 GB; mainline ramoops wants
+a fixed address, so this is the last 3 MB of this unit's DRAM (the
+bootloader's memory node ends at 0xb_0000_0000), kept out of the map:
+six 128 KB dmesg records, a 512 KB console, 1 MB of pmsg. A warm reset -
+a watchdog, the hypervisor, the PMIC's PS_HOLD - leaves the console log
+of the dying kernel there; a cold one leaves nothing, which is an answer
+too. On a unit with less DRAM the reservation fails with a warning and
+the kernel boots without pstore, as before.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ .../dts/qcom/kaanapali-oneplus-iceland.dts     | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+index de92e2a4e7dd..5a50e2962e96 100644
+--- a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
++++ b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+@@ -260,6 +260,24 @@ llcc_lpi_mem: llcc-lpi@ff800000 {
+ 			reg = <0x0 0xff800000 0x0 0x800000>;
+ 			no-map;
+ 		};
++
++		/*
++		 * The pstore backend: the last 3 MB of this unit's DRAM (the
++		 * bootloader's memory node ends at 0xb_0000_0000), kept out of
++		 * the map, so that a warm reset leaves the kernel's console log
++		 * for the next boot to read. The factory tree carries a dynamic
++		 * 2.25 MB region above 4 GB for its own qcom,ramoops. On a unit
++		 * with less DRAM the reservation fails with a warning and the
++		 * kernel boots without pstore.
++		 */
++		ramoops@affc00000 {
++			compatible = "ramoops";
++			reg = <0xa 0xffc00000 0x0 0x300000>;
++			record-size = <0x20000>;
++			console-size = <0x80000>;
++			pmsg-size = <0x100000>;
++			no-map;
++		};
+ 	};
+ 
+ 	sound {
+-- 
+2.53.0
+
