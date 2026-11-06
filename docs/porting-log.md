@@ -4733,3 +4733,21 @@ every boot by boot-census.sh together with the bootloader's mode (which reads "r
 after both a `systemctl reboot` and the silent resets, so it does not discriminate) and kernel-0. The record's layout is to be
 decoded by differencing boots of known kinds and from the downstream gen3 PON driver. The networkd-wait-online unit failed once
 on this boot (a timeout; it failed on an earlier #49 boot too) — not kernel-related.
+
+## 2026-11-06, morning — rev 8 passes F7a at 3.0 A; the silent resets are PS_HOLD warm resets, and the PMIC's own log says so
+
+Rev 7 (the plan's 3.0 A on one pump, the ratio guard removed) had been stopped at 57 s by the shared current rule — four
+samples over 3.3 A as a Chrome launch sagged the pack 95 mV and the 2:1 pump answered with 0.8 A more at its input, the source
+steady, the OCP 2 A away. The rule was written for a current-source adapter; a PPS source follows the load, and the voltage
+law answers every 500 ms. Rev 8 makes the run length the adapter's: four samples for SuperVOOC, twenty (one second) under PPS,
+the ceiling unchanged. It ran the full 30 minutes at ≈ 3.0 A (26 W) with Chrome and YouTube launched; the longest excursion
+over 3.3 A lasted 0.95 s. Rev 9 will add a fast-down step at the tick.
+
+The overnight brought two more silent resets, both on battery, which killed the charger correlation and the flight modules as
+causes. The bootloader's log partition and then the PMIC's own event ring (SDAM 5/6, decoded with the layout the Fedora port
+documented) agree: each silent reset is a PS_HOLD reset of type WARM, after which XBL fails to reload the AOP and hard-resets;
+clean reboots are direct hard resets. The PMIC's PS_HOLD type is configured warm, so the events are a SoC-side drop of
+PS_HOLD outside the kernel's reboot path — watchdog-class or secure-world. A single research agent ranked the hypotheses
+(deep idle, the hypervisor-managed GPU, the display, PCIe, DMA, a secure watchdog) and found that the Fedora port boots with
+clk_ignore_unused pd_ignore_unused regulator_ignore_unused and runs the APSS watchdog; ours disables unused clocks and power
+domains at late init. Soak tests, one variable a night, start tonight.
