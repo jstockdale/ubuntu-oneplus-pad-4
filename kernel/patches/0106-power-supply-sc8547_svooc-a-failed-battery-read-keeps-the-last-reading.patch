@@ -63,7 +63,7 @@ index d06f977f0b04..396d315ae1a9 100644
  	if (read_usb) {
  		p->usb_online = online;
 diff --git a/drivers/power/supply/sc8547_svooc.h b/drivers/power/supply/sc8547_svooc.h
-index d61c9ba52a68..af4a0f26c866 100644
+index 4ab45fcfc253..d2186283eca9 100644
 --- a/drivers/power/supply/sc8547_svooc.h
 +++ b/drivers/power/supply/sc8547_svooc.h
 @@ -152,6 +152,8 @@ struct sc8547_svooc {
@@ -76,7 +76,7 @@ index d61c9ba52a68..af4a0f26c866 100644
  	unsigned long started;
  	unsigned long last_rx;
 diff --git a/drivers/power/supply/sc8547_svooc_core.c b/drivers/power/supply/sc8547_svooc_core.c
-index 137f76cf182e..2471af9eea5e 100644
+index 9810aef6844b..a564c4f9c5bd 100644
 --- a/drivers/power/supply/sc8547_svooc_core.c
 +++ b/drivers/power/supply/sc8547_svooc_core.c
 @@ -112,6 +112,8 @@
@@ -88,7 +88,7 @@ index 137f76cf182e..2471af9eea5e 100644
  #define SVOOC_RETRY_MS		10000
  /*
   * The adapter asks every 45 ms while charging, with pauses of up to 200 ms
-@@ -815,6 +817,8 @@ static void svooc_start(struct sc8547_svooc *sv)
+@@ -816,6 +818,8 @@ static void svooc_start(struct sc8547_svooc *sv)
  	sv->sampled_at = jiffies - msecs_to_jiffies(SVOOC_SAMPLE_MS);
  	sv->therm_at = jiffies;
  	sv->therm_said = false;
@@ -97,7 +97,7 @@ index 137f76cf182e..2471af9eea5e 100644
  	ret = ops->start(sv);
  	if (ret)
  		svooc_stop_locked(sv, ret);
-@@ -1001,8 +1005,9 @@ static int svooc_check(struct sc8547_svooc *sv)
+@@ -1016,8 +1020,9 @@ static int svooc_check(struct sc8547_svooc *sv)
  	if (sv->bat.health != POWER_SUPPLY_HEALTH_GOOD ||
  	    vbat >= SC8547_DIRECT_VBAT_MAX_UV || sv->bat.temp >= SC8547_DIRECT_CELL_MAX_DC)
  		return -ERANGE;
@@ -109,7 +109,7 @@ index 137f76cf182e..2471af9eea5e 100644
  		return -ESTALE;
  	for (i = 0; i < SC8547_DIRECT_THERMS; i++)
  		if (sv->therm_mc[i] >= sc8547_direct_therm_limits[i].hard)
-@@ -1066,7 +1071,7 @@ static void svooc_tick(struct sc8547_svooc *sv)
+@@ -1081,7 +1086,7 @@ static void svooc_tick(struct sc8547_svooc *sv)
  	int therm[SC8547_DIRECT_THERMS], usb_ua = 0, usb_uv = 0, online = 0;
  	bool read_main, read_bat, read_therm, read_usb, suspend = false, changed;
  	bool second_fault = false;
@@ -118,7 +118,7 @@ index 137f76cf182e..2471af9eea5e 100644
  	enum svooc_state state;
  	bool slow;
  	int ret;
-@@ -1098,8 +1103,12 @@ static void svooc_tick(struct sc8547_svooc *sv)
+@@ -1113,8 +1118,12 @@ static void svooc_tick(struct sc8547_svooc *sv)
  			ret = 0;
  		}
  	}
@@ -133,7 +133,7 @@ index 137f76cf182e..2471af9eea5e 100644
  	if (!ret && read_therm) {
  		/* A failed conversion keeps the last reading; svooc_check() bounds its age. */
  		therm_failed = svooc_read_therms(sv, therm);
-@@ -1131,8 +1140,14 @@ static void svooc_tick(struct sc8547_svooc *sv)
+@@ -1146,8 +1155,14 @@ static void svooc_tick(struct sc8547_svooc *sv)
  		sv->second_held = true;
  		sv->sample[1] = (struct sc8547_sample){};
  	}

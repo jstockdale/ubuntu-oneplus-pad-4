@@ -47,9 +47,9 @@ Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
  drivers/power/supply/sc8547_direct_policy.h   |  64 ++++++-
  .../power/supply/sc8547_direct_policy_test.c  |  63 +++++--
  drivers/power/supply/sc8547_pps.c             | 167 ++++++++++++++++--
- drivers/power/supply/sc8547_svooc.h           |   9 +
- drivers/power/supply/sc8547_svooc_core.c      |  14 +-
- 6 files changed, 288 insertions(+), 45 deletions(-)
+ drivers/power/supply/sc8547_svooc.h           |  10 ++
+ drivers/power/supply/sc8547_svooc_core.c      |  29 ++-
+ 6 files changed, 304 insertions(+), 45 deletions(-)
 
 diff --git a/drivers/power/supply/sc8547_direct_policy.c b/drivers/power/supply/sc8547_direct_policy.c
 index 4680c1cdff35..e9f67f490f42 100644
@@ -618,7 +618,7 @@ index e52cb9ad7655..d06f977f0b04 100644
  		   p->arrived && time_before(now, p->ramp_after) ? "waiting" : "open");
  }
 diff --git a/drivers/power/supply/sc8547_svooc.h b/drivers/power/supply/sc8547_svooc.h
-index 03ef540b4970..d61c9ba52a68 100644
+index 03ef540b4970..4ab45fcfc253 100644
 --- a/drivers/power/supply/sc8547_svooc.h
 +++ b/drivers/power/supply/sc8547_svooc.h
 @@ -61,6 +61,8 @@ struct sc8547_svooc;
@@ -658,8 +658,16 @@ index 03ef540b4970..d61c9ba52a68 100644
  };
  
  struct sc8547_svooc {
+@@ -201,6 +210,7 @@ struct sc8547_svooc {
+ 	unsigned int second_fails;
+ 	unsigned int second_low;
+ 	bool second_held;
++	bool second_prep;
+ 	/* Bench: the main pump is not sampled before this, so its watchdog trips. */
+ 	unsigned long stall_until;
+ 	/* No session starts while the system is suspended; under the lock. */
 diff --git a/drivers/power/supply/sc8547_svooc_core.c b/drivers/power/supply/sc8547_svooc_core.c
-index 66071d0877c5..137f76cf182e 100644
+index 66071d0877c5..9810aef6844b 100644
 --- a/drivers/power/supply/sc8547_svooc_core.c
 +++ b/drivers/power/supply/sc8547_svooc_core.c
 @@ -689,6 +689,8 @@ static const struct svooc_adapter_ops svooc_vooc_ops = {
@@ -671,24 +679,46 @@ index 66071d0877c5..137f76cf182e 100644
  	.over_samples = SC8547_DIRECT_OVER_SAMPLES,
  	.stop_failed = "cannot stop the VOOC PHY",
  	.restore_failed = "cannot release D+/D-",
-@@ -902,7 +904,15 @@ static int svooc_second(struct sc8547_svooc *sv, int *change)
+@@ -800,6 +802,7 @@ static void svooc_start(struct sc8547_svooc *sv)
+ 	sv->second_fails = 0;
+ 	sv->second_low = 0;
+ 	sv->second_held = false;
++	sv->second_prep = false;
+ 	sv->stopped_in = SVOOC_IDLE;
+ 	sv->pump_stuck = false;
+ 	sv->ticks = 0;
+@@ -902,7 +905,29 @@ static int svooc_second(struct sc8547_svooc *sv, int *change)
  	if (!sv->second || sv->state != SVOOC_RUNNING)
  		return 0;
  	if (!sv->second_on) {
 -		if (!sv->second_held && sc8547_direct_second_join(m, s)) {
-+		if (!sv->second_held &&
++		if (sv->second_held) {
++			sv->second_prep = false;
++			return 0;
++		}
++		/*
++		 * A join begun is driven every tick until the back-end is ready or
++		 * gives up: the preparation itself may take the main pump's current
++		 * back under the join threshold for a while.
++		 */
++		if (sv->second_prep ||
 +		    sc8547_direct_second_join(m, s, sv->ops->second_join_ua)) {
 +			/* A voltage source makes room first: its RDO up, its request down. */
 +			if (sv->ops->second_prepare) {
 +				int ret = sv->ops->second_prepare(sv);
 +
++				if (ret > 0) {
++					sv->second_prep = true;
++					return 0;
++				}
++				sv->second_prep = false;
 +				if (ret)
-+					return ret > 0 ? 0 : ret;
++					return ret;
 +			}
  			sv->second_on = true;
  			sv->second_at = jiffies;
  			*change = 1;
-@@ -914,7 +924,7 @@ static int svooc_second(struct sc8547_svooc *sv, int *change)
+@@ -914,7 +939,7 @@ static int svooc_second(struct sc8547_svooc *sv, int *change)
  			svooc_second_failed(sv, change);
  			return 0;
  		}
