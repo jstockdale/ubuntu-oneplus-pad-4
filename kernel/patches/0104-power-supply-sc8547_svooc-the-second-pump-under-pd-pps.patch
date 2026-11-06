@@ -16,8 +16,9 @@ thresholds are the adapter's: the factory host opens its second pump at
 1.4 and 1.1 A under SuperVOOC, which the shared constants keep. And a
 voltage source needs room made before the pair draws, where a current
 source does not: the second_prepare operation runs the RDO ahead to the
-pair's value first (the source's limit above the pair before the pair
-exists), then brings the request down by half the input's excess over
+pair's value first, at the current law's full step rather than the ramp's
+100 mA per 3 s (the source's limit above the pair before the pair exists),
+then brings the request down by half the input's excess over
 twice the output beyond the path's offset - a second path in parallel
 halves the pump path's 74 mOhm, so the pair would draw about twice the
 current at the same bus - 20 mV at least and 200 mV at most, and only when
@@ -45,10 +46,10 @@ Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
  drivers/power/supply/sc8547_direct_policy.c   |  16 +-
  drivers/power/supply/sc8547_direct_policy.h   |  64 ++++++-
  .../power/supply/sc8547_direct_policy_test.c  |  63 +++++--
- drivers/power/supply/sc8547_pps.c             | 164 ++++++++++++++++--
+ drivers/power/supply/sc8547_pps.c             | 167 ++++++++++++++++--
  drivers/power/supply/sc8547_svooc.h           |   9 +
  drivers/power/supply/sc8547_svooc_core.c      |  14 +-
- 6 files changed, 286 insertions(+), 44 deletions(-)
+ 6 files changed, 288 insertions(+), 45 deletions(-)
 
 diff --git a/drivers/power/supply/sc8547_direct_policy.c b/drivers/power/supply/sc8547_direct_policy.c
 index 4680c1cdff35..e9f67f490f42 100644
@@ -311,7 +312,7 @@ index 265963a7ec5d..cf021849e35b 100644
  	KUNIT_CASE(sc8547_direct_test_running_disagree),
  	KUNIT_CASE(sc8547_direct_test_second),
 diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
-index e52cb9ad7655..de38b5dd350c 100644
+index e52cb9ad7655..d06f977f0b04 100644
 --- a/drivers/power/supply/sc8547_pps.c
 +++ b/drivers/power/supply/sc8547_pps.c
 @@ -86,6 +86,8 @@
@@ -387,7 +388,7 @@ index e52cb9ad7655..de38b5dd350c 100644
  				return -ERANGE;
  			}
  		} else {
-@@ -697,15 +722,22 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+@@ -697,20 +722,28 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  			return 0;
  		/*
  		 * The current law: the target is the shared arithmetic, bounded by
@@ -418,7 +419,14 @@ index e52cb9ad7655..de38b5dd350c 100644
  		if (p->req_ua != p->sent_ua)
  			return 0;
  		if (p->sent_ua != p->rdo_ua && p->target_ua >= SC8547_DIRECT_MIN_UA) {
-@@ -720,20 +752,25 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+ 			step = sc8547_direct_pps_current_step_ua(p->sent_ua, p->rdo_ua);
+-			if (p->arrived && step > 0) {
++			/* The join's RDO runs ahead at the law's full step, not the ramp's. */
++			if (p->arrived && step > 0 && !p->joining) {
+ 				if (time_before(now, p->ramp_after))
+ 					return 0;
+ 				step = min(step, SC8547_DIRECT_PPS_RAMP_UA);
+@@ -720,20 +753,25 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
  			mod_delayed_work(system_highpri_wq, &p->work, 0);
  			return 0;
  		}
@@ -449,7 +457,7 @@ index e52cb9ad7655..de38b5dd350c 100644
  				return 0;
  			}
  		} else {
-@@ -948,7 +985,7 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -948,7 +986,7 @@ static void svooc_pps_work(struct work_struct *work)
  		ret = sc8547_read_status(sv->main, &regs);
  		regs_read = !ret || ret == -EIO;
  	}
@@ -458,7 +466,7 @@ index e52cb9ad7655..de38b5dd350c 100644
  	if (!ret && enable) {
  		ret = sc8547_enable(sv->main);
  		if (ret)
-@@ -974,7 +1011,14 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -974,7 +1012,14 @@ static void svooc_pps_work(struct work_struct *work)
  		sv->applied_ua = p->req_ua;
  		sv->pending_ua = 0;
  		sv->change = false;
@@ -474,7 +482,7 @@ index e52cb9ad7655..de38b5dd350c 100644
  		p->up_steps = 0;
  		p->up_uv = 0;
  		p->stalled = false;
-@@ -1387,6 +1431,59 @@ static int svooc_pps_restart(struct sc8547_svooc *sv)
+@@ -1387,6 +1432,59 @@ static int svooc_pps_restart(struct sc8547_svooc *sv)
  	return 0;
  }
  
@@ -534,7 +542,7 @@ index e52cb9ad7655..de38b5dd350c 100644
  /* The buck may be seen idle anywhere from 4.5 V to the 9.5 V cap. */
  static const struct svooc_adapter_ops svooc_pps_ops = {
  	.name = "PD PPS",
-@@ -1394,6 +1491,8 @@ static const struct svooc_adapter_ops svooc_pps_ops = {
+@@ -1394,6 +1492,8 @@ static const struct svooc_adapter_ops svooc_pps_ops = {
  	.quiet_max_uv = SC8547_DIRECT_PPS_QUIET_MAX_UV,
  	.restore_max_uv = SC8547_DIRECT_PPS_EXIT_UV,
  	.pregrant_max_uv = SC8547_DIRECT_RAIL_UV,
@@ -543,7 +551,7 @@ index e52cb9ad7655..de38b5dd350c 100644
  	.over_samples = SC8547_DIRECT_PPS_OVER_SAMPLES,
  	.slow = true,
  	.setup = svooc_pps_setup,
-@@ -1404,6 +1503,7 @@ static const struct svooc_adapter_ops svooc_pps_ops = {
+@@ -1404,6 +1504,7 @@ static const struct svooc_adapter_ops svooc_pps_ops = {
  	.release = svooc_pps_release,
  	.retry = svooc_pps_retry,
  	.restart = svooc_pps_restart,
@@ -551,7 +559,7 @@ index e52cb9ad7655..de38b5dd350c 100644
  };
  
  static ssize_t svooc_pps_protocols_read(struct file *file, char __user *buf, size_t count,
-@@ -1597,6 +1697,31 @@ static int svooc_pps_stall_set(void *data, u64 val)
+@@ -1597,6 +1698,31 @@ static int svooc_pps_stall_set(void *data, u64 val)
  DEFINE_DEBUGFS_ATTRIBUTE(svooc_pps_stall_fops, svooc_pps_stall_get, svooc_pps_stall_set,
  			 "%llu\n");
  
@@ -583,7 +591,7 @@ index e52cb9ad7655..de38b5dd350c 100644
  int svooc_pps_init(struct sc8547_svooc *sv)
  {
  	struct svooc_pps *p;
-@@ -1608,6 +1733,7 @@ int svooc_pps_init(struct sc8547_svooc *sv)
+@@ -1608,6 +1734,7 @@ int svooc_pps_init(struct sc8547_svooc *sv)
  	INIT_DELAYED_WORK(&p->work, svooc_pps_work);
  	p->delta_uv = SVOOC_PPS_DELTA_UV;
  	p->hold_ms = SVOOC_PPS_HOLD_MS;
@@ -591,7 +599,7 @@ index e52cb9ad7655..de38b5dd350c 100644
  	sv->pps = p;
  	return 0;
  }
-@@ -1626,6 +1752,7 @@ void svooc_pps_debugfs(struct sc8547_svooc *sv)
+@@ -1626,6 +1753,7 @@ void svooc_pps_debugfs(struct sc8547_svooc *sv)
  	debugfs_create_file_unsafe("sweep_uv", 0644, sv->debugfs, sv, &svooc_pps_sweep_fops);
  	debugfs_create_file_unsafe("switch_ua", 0644, sv->debugfs, sv, &svooc_pps_switch_fops);
  	debugfs_create_file_unsafe("stall_ms", 0644, sv->debugfs, sv, &svooc_pps_stall_fops);
@@ -599,7 +607,7 @@ index e52cb9ad7655..de38b5dd350c 100644
  }
  
  /*
-@@ -1671,7 +1798,8 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
+@@ -1671,7 +1799,8 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
  	seq_printf(s, "pps switch %d uA hold-steps %u up-steps %u stalled %d idle-polls %u over-ticks %u stall %s\n",
  		   p->switch_ua, p->hold_steps, p->up_steps, p->stalled, p->idle_polls, p->over_ticks,
  		   sv->stall_until && time_before(now, sv->stall_until) ? "on" : "off");
