@@ -24,10 +24,10 @@ Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
  3 files changed, 35 insertions(+), 8 deletions(-)
 
 diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
-index de38b5dd350c..5af8e34f780c 100644
+index d06f977f0b04..396d315ae1a9 100644
 --- a/drivers/power/supply/sc8547_pps.c
 +++ b/drivers/power/supply/sc8547_pps.c
-@@ -876,6 +876,7 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -877,6 +877,7 @@ static void svooc_pps_work(struct work_struct *work)
  	struct sc8547_status regs;
  	enum svooc_state state;
  	bool suspend = false, read_bat = false, read_usb = false, write = false;
@@ -35,7 +35,7 @@ index de38b5dd350c..5af8e34f780c 100644
  	bool read_regs = false, regs_read = false, enter = false, enable = false;
  	bool stop_pump = false;
  	bool write_ua = false;
-@@ -978,8 +979,12 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -979,8 +980,12 @@ static void svooc_pps_work(struct work_struct *work)
  		ret = svooc_set_input(sv, true);
  	if (!ret && read_usb)
  		ret = svooc_pps_read_usb(sv, &online, &usb_uv, &usb_ua);
@@ -50,7 +50,7 @@ index de38b5dd350c..5af8e34f780c 100644
  	if (!ret && read_regs) {
  		/* Through the pump driver's fault latch; after a fault the bytes still come. */
  		ret = sc8547_read_status(sv->main, &regs);
-@@ -1036,6 +1041,11 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -1037,6 +1042,11 @@ static void svooc_pps_work(struct work_struct *work)
  	if (read_bat) {
  		sv->bat = bat;
  		p->bat_at = jiffies;
