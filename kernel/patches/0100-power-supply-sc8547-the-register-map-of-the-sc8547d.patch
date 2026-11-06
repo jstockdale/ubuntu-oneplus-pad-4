@@ -189,10 +189,10 @@ index 88a71589e8db..d933bf442229 100644
  	return 0;
  }
 diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
-index 935be9344d39..ed408681340c 100644
+index aec39510f23e..e52cb9ad7655 100644
 --- a/drivers/power/supply/sc8547_pps.c
 +++ b/drivers/power/supply/sc8547_pps.c
-@@ -980,9 +980,9 @@ static void svooc_pps_work(struct work_struct *work)
+@@ -961,9 +961,9 @@ static void svooc_pps_work(struct work_struct *work)
  	if (regs_read) {
  		p->regs = regs;
  		p->lifted = true;
@@ -205,7 +205,7 @@ index 935be9344d39..ed408681340c 100644
  	}
  	if (ret)
  		goto stop;
-@@ -1385,8 +1385,9 @@ static int svooc_pps_restart(struct sc8547_svooc *sv)
+@@ -1366,8 +1366,9 @@ static int svooc_pps_restart(struct sc8547_svooc *sv)
  	p->restarts_in_window++;
  	p->restarts++;
  	dev_info(sv->dev,
@@ -218,7 +218,7 @@ index 935be9344d39..ed408681340c 100644
  	/* The lift's clock, for the shared identify timeout. */
  	sv->started = now;
 diff --git a/drivers/power/supply/sc8547_svooc_core.c b/drivers/power/supply/sc8547_svooc_core.c
-index d57e91421fb7..4a3641b7163d 100644
+index 44e610d7ce61..66071d0877c5 100644
 --- a/drivers/power/supply/sc8547_svooc_core.c
 +++ b/drivers/power/supply/sc8547_svooc_core.c
 @@ -50,7 +50,7 @@
@@ -230,8 +230,8 @@ index d57e91421fb7..4a3641b7163d 100644
  
  #define SC8547_PHY_TX_DONE	BIT(0)
  #define SC8547_PHY_RX_DONE	BIT(1)
-@@ -830,9 +830,9 @@ static int svooc_check_running(struct sc8547_svooc *sv)
- 				       &sv->disagree, &sv->over_samples);
+@@ -832,9 +832,9 @@ static int svooc_check_running(struct sc8547_svooc *sv)
+ 				       &sv->over_samples);
  	/* No fault is latched for a pump that stopped on its own: say what it read. */
  	if (ret == -EIO && sv->state == SVOOC_RUNNING)
 -		dev_warn(sv->dev, "%s: the main pump stopped switching (status %02x, %d uA at %d uV)\n",
