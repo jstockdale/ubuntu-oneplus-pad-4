@@ -1,0 +1,77 @@
+From bf48d922438ad319b02c10ebf6d9f79deabc4af0 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Sat, 7 Nov 2026 13:07:34 -0800
+Subject: [PATCH] drm/panel: oneplus-iceland-nt36536: prefer 120 Hz while the
+ pen is scanned for it
+
+The NT36536 drives the display and scans the touch and the pen in the
+display's vertical blanking. With the firmware as this driver leaves it,
+the pen is scanned for the 120 Hz timing: at 144 Hz, whose timing has 80
+lines of blanking against 120 Hz's 300, the controller emits no pen frame
+and reports no pen while the finger still reports; switched back to 120 Hz
+it finds the pen again at once (OnePlus Pad 4, 2026-11-07, with the DPU
+admitting the 144 Hz mode). The stock driver tells the firmware the refresh
+rate; this one does not yet.
+
+List 120 Hz first, so that it is the preferred mode and the one a compositor
+starts in; 144 Hz stays in the list to be picked when the pen is not needed.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ .../drm/panel/panel-oneplus-iceland-nt36536.c | 32 ++++++++++++-------
+ 1 file changed, 20 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-oneplus-iceland-nt36536.c b/drivers/gpu/drm/panel/panel-oneplus-iceland-nt36536.c
+index 77018dbfe361..f6319d18e6be 100644
+--- a/drivers/gpu/drm/panel/panel-oneplus-iceland-nt36536.c
++++ b/drivers/gpu/drm/panel/panel-oneplus-iceland-nt36536.c
+@@ -218,18 +218,14 @@ static int iceland_csot_init_sequence(struct panel_info *pinfo)
+ }
+ 
+ static const struct drm_display_mode iceland_csot_modes[] = {
+-	{
+-		/* 144Hz */
+-		.clock = (3392 + 64 + 32 + 40) * (2400 + 26 + 2 + 52) * 144 / 1000,
+-		.hdisplay = 3392,
+-		.hsync_start = 3392 + 64,
+-		.hsync_end = 3392 + 64 + 32,
+-		.htotal = 3392 + 64 + 32 + 40,
+-		.vdisplay = 2400,
+-		.vsync_start = 2400 + 26,
+-		.vsync_end = 2400 + 26 + 2,
+-		.vtotal = 2400 + 26 + 2 + 52,
+-	},
++	/*
++	 * 120 Hz first, so that it is the preferred mode: the NT36536 drives the
++	 * display and scans the touch and the pen in the vertical blanking, and
++	 * with the firmware as this driver leaves it the pen is scanned for the
++	 * 120 Hz timing - at 144 Hz (80 lines of blanking against 300) the
++	 * controller never sees the pen, while the finger still reports (OnePlus
++	 * Pad 4, 2026-11-07). 144 Hz stays in the list for a compositor to pick.
++	 */
+ 	{
+ 		/* 120Hz */
+ 		.clock = (3392 + 100 + 64 + 104) * (2400 + 26 + 2 + 272) * 120 / 1000,
+@@ -242,6 +238,18 @@ static const struct drm_display_mode iceland_csot_modes[] = {
+ 		.vsync_end = 2400 + 26 + 2,
+ 		.vtotal = 2400 + 26 + 2 + 272,
+ 	},
++	{
++		/* 144Hz */
++		.clock = (3392 + 64 + 32 + 40) * (2400 + 26 + 2 + 52) * 144 / 1000,
++		.hdisplay = 3392,
++		.hsync_start = 3392 + 64,
++		.hsync_end = 3392 + 64 + 32,
++		.htotal = 3392 + 64 + 32 + 40,
++		.vdisplay = 2400,
++		.vsync_start = 2400 + 26,
++		.vsync_end = 2400 + 26 + 2,
++		.vtotal = 2400 + 26 + 2 + 52,
++	},
+ 	{
+ 		/* 90Hz */
+ 		.clock = (3392 + 420 + 160 + 320) * (2400 + 26 + 2 + 52) * 90 / 1000,
+-- 
+2.53.0
+
