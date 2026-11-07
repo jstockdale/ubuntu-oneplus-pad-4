@@ -1,0 +1,155 @@
+From 576b80637d74524b4b727f877a36122cec3a1c16 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Sat, 7 Nov 2026 10:59:02 -0800
+Subject: [PATCH] power: supply: sc8547_svooc: PD PPS on by default, a
+ protocols= parameter
+
+With the PD PPS back-end flown through its laws, one pump and two (F5 to
+F7b on the OnePlus Pad 4, 2026-11-04 to -06), a session may start on a PD
+PPS source as it does on a SuperVOOC adapter: the protocols mask defaults
+to every protocol built in. The module parameter protocols= narrows it at
+probe ("vooc" leaves PD sources to the PMIC's own charger); the debugfs
+knob still changes it at run time, through the same parser, which no longer
+accepts a protocol that is not built in.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ drivers/power/supply/Kconfig             |  7 +++--
+ drivers/power/supply/sc8547_pps.c        | 17 +++--------
+ drivers/power/supply/sc8547_svooc.h      |  3 +-
+ drivers/power/supply/sc8547_svooc_core.c | 38 +++++++++++++++++++++++-
+ 4 files changed, 48 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index d031fc11d619..5b6cc3e1f86a 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -280,8 +280,11 @@ config CHARGER_SC8547_PPS
+ 	  driver: a USB PD source with a programmable power supply (PPS)
+ 	  object is charged from through the same pumps, with the Qualcomm
+ 	  PMIC GLINK USB supply making the contract on the host's behalf.
+-	  The back-end runs only when "pps" is in the driver's debugfs
+-	  protocols mask; the SuperVOOC back-end is not changed by it.
++	  Once built the back-end is on: a session may start on a PD PPS
++	  source as well as on a SuperVOOC adapter. The module parameter
++	  protocols= (and the debugfs mask at run time) narrows that;
++	  protocols=vooc leaves PD sources to the PMIC's own charger. The
++	  SuperVOOC back-end is not changed by it.
+ 
+ 	  If unsure, say N.
+ 
+diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
+index df654f3ea229..eb9538a48f18 100644
+--- a/drivers/power/supply/sc8547_pps.c
++++ b/drivers/power/supply/sc8547_pps.c
+@@ -1636,25 +1636,16 @@ static ssize_t svooc_pps_protocols_write(struct file *file, const char __user *b
+ 					 size_t count, loff_t *ppos)
+ {
+ 	struct sc8547_svooc *sv = file->private_data;
+-	char text[32], *s, *token;
+-	unsigned int mask = 0;
++	char text[32];
++	unsigned int mask;
+ 
+ 	if (count >= sizeof(text))
+ 		return -EINVAL;
+ 	if (copy_from_user(text, buf, count))
+ 		return -EFAULT;
+ 	text[count] = '\0';
+-	s = text;
+-	while ((token = strsep(&s, ",\n ")) != NULL) {
+-		if (!*token)
+-			continue;
+-		if (!strcmp(token, "vooc"))
+-			mask |= SVOOC_PROTOCOL_VOOC;
+-		else if (!strcmp(token, "pps"))
+-			mask |= SVOOC_PROTOCOL_PPS;
+-		else
+-			return -EINVAL;
+-	}
++	if (svooc_parse_protocols(text, &mask))
++		return -EINVAL;
+ 	WRITE_ONCE(sv->protocols, mask);
+ 	return count;
+ }
+diff --git a/drivers/power/supply/sc8547_svooc.h b/drivers/power/supply/sc8547_svooc.h
+index d2186283eca9..49df7644df14 100644
+--- a/drivers/power/supply/sc8547_svooc.h
++++ b/drivers/power/supply/sc8547_svooc.h
+@@ -29,7 +29,7 @@ struct regmap;
+ struct seq_file;
+ struct svooc_pps;
+ 
+-/* The adapter protocols a session may be started with; a debugfs mask. */
++/* The protocols a session may start with: the module parameter and debugfs mask. */
+ #define SVOOC_PROTOCOL_VOOC	BIT(0)
+ #define SVOOC_PROTOCOL_PPS	BIT(1)
+ 
+@@ -221,6 +221,7 @@ struct sc8547_svooc {
+ 
+ /* The session's helpers a back-end uses, in sc8547_svooc_core.c. */
+ int svooc_get(struct power_supply *psy, enum power_supply_property prop, int *value);
++int svooc_parse_protocols(const char *text, unsigned int *mask);
+ int svooc_set_input(struct sc8547_svooc *sv, bool suspend);
+ int svooc_read_battery(struct sc8547_svooc *sv, struct sc8547_direct_battery *bat);
+ int svooc_target_ua(struct sc8547_svooc *sv);
+diff --git a/drivers/power/supply/sc8547_svooc_core.c b/drivers/power/supply/sc8547_svooc_core.c
+index a564c4f9c5bd..4e1d787518cb 100644
+--- a/drivers/power/supply/sc8547_svooc_core.c
++++ b/drivers/power/supply/sc8547_svooc_core.c
+@@ -1498,6 +1498,36 @@ static int svooc_get_curve(struct sc8547_svooc *sv)
+ 	return 0;
+ }
+ 
++static char *svooc_protocols_param;
++module_param_named(protocols, svooc_protocols_param, charp, 0444);
++MODULE_PARM_DESC(protocols,
++		 "adapter protocols a session may start with: vooc, pps or vooc,pps (default: every protocol built in)");
++
++/*
++ * The protocols mask from its text, "vooc,pps": the module parameter at
++ * probe, the debugfs knob at run time. A protocol not built in is not a word.
++ */
++int svooc_parse_protocols(const char *text, unsigned int *mask)
++{
++	char copy[32], *s = copy, *token;
++	unsigned int m = 0;
++
++	if (strscpy(copy, text, sizeof(copy)) < 0)
++		return -EINVAL;
++	while ((token = strsep(&s, ",\n ")) != NULL) {
++		if (!*token)
++			continue;
++		if (!strcmp(token, "vooc"))
++			m |= SVOOC_PROTOCOL_VOOC;
++		else if (!strcmp(token, "pps") && IS_ENABLED(CONFIG_CHARGER_SC8547_PPS))
++			m |= SVOOC_PROTOCOL_PPS;
++		else
++			return -EINVAL;
++	}
++	*mask = m;
++	return 0;
++}
++
+ static int svooc_probe(struct auxiliary_device *adev,
+ 		       const struct auxiliary_device_id *id)
+ {
+@@ -1514,7 +1544,13 @@ static int svooc_probe(struct auxiliary_device *adev,
+ 	sv->mode = POWER_SUPPLY_CHARGE_TYPE_FAST;
+ 	sv->proto.circuit = SVOOC_CIRCUIT;
+ 	sv->plugged_at = jiffies;
+-	sv->protocols = SVOOC_PROTOCOL_VOOC;
++	/* Every protocol built in, unless the module parameter says otherwise. */
++	sv->protocols = SVOOC_PROTOCOL_VOOC |
++			(IS_ENABLED(CONFIG_CHARGER_SC8547_PPS) ? SVOOC_PROTOCOL_PPS : 0);
++	if (svooc_protocols_param &&
++	    svooc_parse_protocols(svooc_protocols_param, &sv->protocols))
++		dev_warn(dev, "protocols=%s not understood: keeping the default\n",
++			 svooc_protocols_param);
+ 	mutex_init(&sv->lock);
+ 	INIT_DELAYED_WORK(&sv->work, svooc_work);
+ 	ret = svooc_pps_init(sv);
+-- 
+2.53.0
+

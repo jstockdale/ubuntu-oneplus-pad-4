@@ -1,0 +1,196 @@
+From 0155e5fafecfcae475312d2060ad47014090a302 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Sat, 7 Nov 2026 10:59:02 -0800
+Subject: [PATCH] power: supply: sc8547_svooc: a fast step down for a large PD
+ PPS excursion
+
+The voltage law answers at the 500 ms poll. A load step at the output - an
+application launch on the OnePlus Pad 4 - makes a 2:1 pump fed from a
+voltage source draw more at its input at once, and a current-limited source
+takes a moment to limit it: the pumps sat over 3.3 A for 0.95 s in F7a
+attempt 14b (2026-11-06), one frame short of the shared over-current rule's
+second, and rev 7 before it was ended by that rule on a Chrome launch.
+
+At the 50 ms tick, a summed input current more than the hold's over band
+(300 mA) above the current law's target brings the request down one hold
+step (40 mV) at once, at most every 200 ms, never under the floor of twice
+the battery voltage plus the margin, while the RDO stands and no write is
+outstanding; the law climbs back at its poll once the current is under. The
+first step of an excursion is logged, the status line counts the steps, and
+the pure decision joins the policy library with its KUnit case.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ drivers/power/supply/sc8547_direct_policy.h   | 27 ++++++++++++
+ .../power/supply/sc8547_direct_policy_test.c  | 19 +++++++++
+ drivers/power/supply/sc8547_pps.c             | 42 ++++++++++++++++++-
+ 3 files changed, 87 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/sc8547_direct_policy.h b/drivers/power/supply/sc8547_direct_policy.h
+index 1b9e4698a8b1..1a2a05b9b450 100644
+--- a/drivers/power/supply/sc8547_direct_policy.h
++++ b/drivers/power/supply/sc8547_direct_policy.h
+@@ -582,6 +582,33 @@ static inline int sc8547_direct_pps_request_floor_uv(int vbat_uv)
+ 	return 2 * vbat_uv + SC8547_DIRECT_PPS_FLOOR_MARGIN_UV;
+ }
+ 
++/**
++ * sc8547_direct_pps_fast_down_uv() - the tick's answer to a large excursion
++ * @ibus_ua: the pumps' summed input current
++ * @target_ua: the current law's target
++ * @sent_uv: the request in force
++ * @floor_uv: the request floor, sc8547_direct_pps_request_floor_uv()
++ *
++ * The voltage law answers at the 500 ms poll. A load step at the output holds
++ * a current-limited source's pumps over the target for most of a second, and
++ * the shared over-current rule counts samples meanwhile (F7a attempt 14b,
++ * 2026-11-06: 0.95 s over 3.3 A against the rule's second). At the tick a
++ * current more than the hold's over band above the target brings the request
++ * down one hold step at once, never under the floor.
++ *
++ * Return: the new request, or 0 when none applies.
++ */
++static inline int sc8547_direct_pps_fast_down_uv(int ibus_ua, int target_ua, int sent_uv,
++						 int floor_uv)
++{
++	int req;
++
++	if (ibus_ua <= target_ua + SC8547_DIRECT_PPS_HOLD_OVER_UA)
++		return 0;
++	req = max(sent_uv - SC8547_DIRECT_PPS_HOLD_STEP_UV, floor_uv);
++	return req < sent_uv ? req : 0;
++}
++
+ /**
+  * sc8547_direct_pps_hold_request_uv() - the next request under the voltage law
+  * @sent_uv: the request in force
+diff --git a/drivers/power/supply/sc8547_direct_policy_test.c b/drivers/power/supply/sc8547_direct_policy_test.c
+index cf021849e35b..2263cc130929 100644
+--- a/drivers/power/supply/sc8547_direct_policy_test.c
++++ b/drivers/power/supply/sc8547_direct_policy_test.c
+@@ -1223,6 +1223,24 @@ static void sc8547_direct_test_pps_hold(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, sc8547_direct_pps_pump_idle(0, false));
+ }
+ 
++/*
++ * The tick's fast step down: over the band by more than 300 mA, one 40 mV
++ * step, never under the floor.
++ */
++static void sc8547_direct_test_pps_fast_down(struct kunit *test)
++{
++	int floor = sc8547_direct_pps_request_floor_uv(4300000);
++
++	KUNIT_EXPECT_EQ(test, floor, 8700000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_fast_down_uv(3300000, 3000000, 8900000, floor), 0);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_fast_down_uv(3300001, 3000000, 8900000, floor),
++			8860000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_fast_down_uv(4000000, 3000000, 8720000, floor),
++			8700000);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_fast_down_uv(4000000, 3000000, 8700000, floor), 0);
++	KUNIT_EXPECT_EQ(test, sc8547_direct_pps_fast_down_uv(2000000, 3000000, 8900000, floor), 0);
++}
++
+ static void sc8547_direct_test_pps_current(struct kunit *test)
+ {
+ 	/* The ladder by distance, both ways, on the 50 mA granularity. */
+@@ -1355,6 +1373,7 @@ static struct kunit_case sc8547_direct_test_cases[] = {
+ 	KUNIT_CASE(sc8547_direct_test_pps_attempts),
+ 	KUNIT_CASE(sc8547_direct_test_pps_sweep),
+ 	KUNIT_CASE(sc8547_direct_test_pps_hold),
++	KUNIT_CASE(sc8547_direct_test_pps_fast_down),
+ 	KUNIT_CASE(sc8547_direct_test_pps_current),
+ 	{}
+ };
+diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
+index ba3778e6da9f..df654f3ea229 100644
+--- a/drivers/power/supply/sc8547_pps.c
++++ b/drivers/power/supply/sc8547_pps.c
+@@ -88,6 +88,8 @@
+ #define SVOOC_PPS_LOST_TICKS	6
+ /* The second pump's join must come together within this long, else one pump for the session. */
+ #define SVOOC_PPS_JOIN_MS	5000
++/* The tick steps the request down for a large excursion no oftener than this. */
++#define SVOOC_PPS_FAST_DOWN_MS	200
+ 
+ /**
+  * struct svooc_pps - a PD PPS session beside the shared session state
+@@ -151,6 +153,9 @@
+  * @second_unworthy: the second pump is held because the object would not
+  *	buy the pair its gain; a larger object lets it go.
+  * @objects: changes of the source's programmable object adopted this session.
++ * @fast_at: when the tick last stepped the request down for an excursion.
++ * @fast_downs: those steps this session.
++ * @fast_run: of them, in the excursion under way; 0 once the current is back.
+  * @landed_uv: the lift target when the lift landed; the sweep's floor.
+  * @bat_at: when @sv->bat was last read by the slow worker.
+  * @usb_at: when the supply was last read.
+@@ -244,6 +249,9 @@ struct svooc_pps {
+ 	unsigned int joins;
+ 	bool second_unworthy;
+ 	unsigned int objects;
++	unsigned long fast_at;
++	unsigned int fast_downs;
++	unsigned int fast_run;
+ 	int landed_uv;
+ 	unsigned long bat_at;
+ 	unsigned long usb_at;
+@@ -482,6 +490,9 @@ static int svooc_pps_setup(struct sc8547_svooc *sv)
+ 	p->joins = 0;
+ 	p->second_unworthy = false;
+ 	p->objects = 0;
++	p->fast_at = 0;
++	p->fast_downs = 0;
++	p->fast_run = 0;
+ 	p->landed_uv = 0;
+ 	p->usb_online = SVOOC_PPS_FIXED_ONLINE;
+ 	p->usb_at = jiffies;
+@@ -677,6 +688,34 @@ static int svooc_pps_tick(struct sc8547_svooc *sv, unsigned long now)
+ 		} else {
+ 			p->over_ticks = 0;
+ 		}
++		/*
++		 * A large excursion is answered at the tick, not the poll: a load
++		 * step at the output holds a current-limited source's pumps over
++		 * the target for most of a second (F7a attempt 14b, 2026-11-06:
++		 * 0.95 s over 3.3 A against the shared rule's one second). One hold
++		 * step down every 200 ms while the current sits more than the hold's
++		 * over band above the target, never under the floor; the law climbs
++		 * back at the poll once it is under.
++		 */
++		if (sv->state == SVOOC_RUNNING && p->arrived && !p->joining && !p->writing &&
++		    p->req_uv == p->sent_uv && p->req_ua == p->sent_ua) {
++			int fast_floor = sc8547_direct_pps_request_floor_uv(sv->bat.uv);
++			int fast = sc8547_direct_pps_fast_down_uv(svooc_pps_ibus(sv), p->target_ua,
++								 p->sent_uv, fast_floor);
++
++			if (!fast) {
++				p->fast_run = 0;
++			} else if (time_after_eq(now, p->fast_at +
++						  msecs_to_jiffies(SVOOC_PPS_FAST_DOWN_MS))) {
++				if (!p->fast_run++)
++					dev_info(sv->dev, "PD PPS fast step: %d uA against the %d uA target, request %d -> %d mV\n",
++						 svooc_pps_ibus(sv), p->target_ua,
++						 p->sent_uv / 1000, fast / 1000);
++				p->fast_downs++;
++				p->fast_at = now;
++				svooc_pps_ask(sv, fast);
++			}
++		}
+ 	}
+ 
+ 	if (time_before(now, p->poll_at + msecs_to_jiffies(SVOOC_PPS_POLL_MS)))
+@@ -1867,8 +1906,9 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
+ 	seq_printf(s, "pps lift %s status %02x protection %02x ocp %02x exit round %u held %d pump stuck %d\n",
+ 		   p->lifted ? "done" : "not done", p->regs.status, p->regs.protection,
+ 		   p->regs.ibus_ocp, p->exit_round, p->held, sv->pump_stuck);
+-	seq_printf(s, "pps switch %d uA hold-steps %u up-steps %u stalled %d idle-polls %u over-ticks %u stall %s\n",
++	seq_printf(s, "pps switch %d uA hold-steps %u up-steps %u stalled %d idle-polls %u over-ticks %u fast-downs %u stall %s\n",
+ 		   p->switch_ua, p->hold_steps, p->up_steps, p->stalled, p->idle_polls, p->over_ticks,
++		   p->fast_downs,
+ 		   sv->stall_until && time_before(now, sv->stall_until) ? "on" : "off");
+ 	seq_printf(s, "pps law target %d uA rdo %d uA sent %d uA arrived %d cur-steps %u restarts %u dual %d joining %d joins %u ramp %s\n",
+ 		   p->target_ua, p->rdo_ua, p->sent_ua, p->arrived, p->cur_steps, p->restarts,
+-- 
+2.53.0
+

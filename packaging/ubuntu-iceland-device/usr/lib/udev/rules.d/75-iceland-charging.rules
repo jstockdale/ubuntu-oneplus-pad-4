@@ -1,17 +1,14 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# OnePlus Pad 4: SuperVOOC policy. Perpetua's sc8547_svooc driver comes up
-# with charge_types = Fast (sc8547_svooc.c, probe), i.e. it would run a
-# SuperVOOC session as soon as a VOOC adapter identifies on a 5 V DCP
-# source. In Standard the driver never starts a session (the start gate,
-# the retry path and the periodic check all require Fast) and PD charging
-# through battmgr is untouched. Until this port's staged validation has
-# passed (rung P: the driver picks the session current from the charge
-# level — 2 A above 85 %, 3 A from 56 %, up to 6.2 A at 55 % and below —
-# so the stages are run at those charge levels with the thermistors
-# logged), every boot starts in Standard; the session script opts in
-# deliberately (a flag under /run/iceland tells the policy unit to leave
-# the opt-in alone). Remove this rule and the unit when the validation
-# lands.
+# OnePlus Pad 4: direct-charging policy. The sc8547_svooc driver comes up
+# with charge_types = Fast and runs a charge-pump session when an adapter it
+# knows identifies (a SuperVOOC adapter on a 5 V DCP source, a PD source
+# with a usable PPS object); in Standard it never starts one and PD
+# charging through battmgr is untouched. The staged validation passed
+# (SuperVOOC stages 2026-11-03/-06, PD PPS flights 2026-11-04 to -06), so
+# the policy unit keeps the driver in Fast - after a bench flight that
+# ended in Standard, or when "iceland.svooc=standard" on the kernel command
+# line asks for Standard - and a flag under /run/iceland tells it to leave a
+# bench's own mode alone.
 #
 # Why the rule hands the device to systemd instead of writing the
 # attribute (0.2.30 did, and it held only on hand-triggered events): the

@@ -1,21 +1,28 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-3-Clause
-# OnePlus Pad 4: apply the SuperVOOC policy. The sc8547_svooc session driver
-# probes in Fast and would run a charge-pump session as soon as a VOOC
-# adapter identifies on a 5 V DCP source; until this port's staged validation
-# has passed the driver is held in Standard (no session; PD charging through
-# battmgr is untouched) and the validation opts in by hand.
+# OnePlus Pad 4: apply the direct-charging policy. The sc8547_svooc session
+# driver probes in Fast and runs a charge-pump session when an adapter it
+# knows identifies: a SuperVOOC adapter on a 5 V DCP source, or a PD source
+# with a usable programmable (PPS) object. The port's staged validation
+# passed (SuperVOOC stages on the OEM brick 2026-11-03 and -06, PD PPS
+# flights F5-F7 on 2026-11-04 to -06), so the policy is Fast: the driver's
+# own gates decide. "iceland.svooc=standard" on the kernel command line, or
+# ICELAND_SVOOC_MODE=Standard in the environment, holds Standard instead
+# (no session; PD charging through battmgr is untouched).
 #
 # Runs at boot (multi-user.target) and whenever 75-iceland-charging.rules
 # tags the supply (udev "add" or "change": the kernel emits no "add" for this
 # supply, see the rule). Idempotent: writes only when the mode is not the
-# policy, and never while an opt-in flag exists — the session script creates
-# /run/iceland/svooc-opt-in before it writes Fast and removes it when the
-# session is over, so a change event during a staged session cannot end it.
-# Every decision is logged under the tag iceland-charging-policy.
+# policy, and never while an opt-in flag exists — the bench scripts create
+# /run/iceland/svooc-opt-in around a flight so that a change event during
+# one cannot change its mode. Every decision is logged under the tag
+# iceland-charging-policy.
 set -u
 
-MODE=${ICELAND_SVOOC_MODE:-Standard}
+MODE=${ICELAND_SVOOC_MODE:-Fast}
+if grep -q -w 'iceland.svooc=standard' /proc/cmdline 2>/dev/null; then
+	MODE=Standard
+fi
 SUPPLY=/sys/class/power_supply/sc8547-svooc/charge_types
 FLAG=/run/iceland/svooc-opt-in
 WAIT=${ICELAND_SVOOC_WAIT:-90}

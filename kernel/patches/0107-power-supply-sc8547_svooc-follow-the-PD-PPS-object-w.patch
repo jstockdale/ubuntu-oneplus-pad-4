@@ -1,0 +1,180 @@
+From 5ce91b19363c6759bfee198083cf125637d0eb61 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Sat, 7 Nov 2026 10:58:37 -0800
+Subject: [PATCH] power: supply: sc8547_svooc: follow the PD PPS object while
+ the session runs
+
+A source may re-advertise its capabilities under a running contract. The
+Anker that flew F7b (2026-11-06, attempt 15) offers a 3.3 A programmable
+object while its other port is loaded and the 5 A one once it is not, and
+swaps them 300 ms after a contract; the session had read the object at the
+gate and bounded its target and RDO by it for the whole run - correctly, on
+the wrong object - and was ended by the renegotiation when the other port
+was unplugged.
+
+The slow worker reads the object again with every supply read, once a
+second, from the lift on. A changed object that the session can run under
+is adopted: the current law's bounds and the RDO follow it from the next
+poll (down at once under a smaller one), the request comes down to a lower
+ceiling with the next write, and a second pump held only because the first
+object would not buy the pair its 300 mA may join under one that does. An
+object the session could not run under ends it as a lost contract does. At
+the entry a changed object was a refusal; a usable one is now adopted the
+same way. The status line counts the objects adopted.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ drivers/power/supply/sc8547_pps.c | 77 +++++++++++++++++++++++++++----
+ 1 file changed, 69 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/power/supply/sc8547_pps.c b/drivers/power/supply/sc8547_pps.c
+index 396d315ae1a9..ba3778e6da9f 100644
+--- a/drivers/power/supply/sc8547_pps.c
++++ b/drivers/power/supply/sc8547_pps.c
+@@ -148,6 +148,9 @@
+  * @join_since: when the join began.
+  * @join_drop_uv: how far the request came down for the join; 0 until it has.
+  * @joins: joins of the second pump this session.
++ * @second_unworthy: the second pump is held because the object would not
++ *	buy the pair its gain; a larger object lets it go.
++ * @objects: changes of the source's programmable object adopted this session.
+  * @landed_uv: the lift target when the lift landed; the sweep's floor.
+  * @bat_at: when @sv->bat was last read by the slow worker.
+  * @usb_at: when the supply was last read.
+@@ -239,6 +242,8 @@ struct svooc_pps {
+ 	unsigned long join_since;
+ 	int join_drop_uv;
+ 	unsigned int joins;
++	bool second_unworthy;
++	unsigned int objects;
+ 	int landed_uv;
+ 	unsigned long bat_at;
+ 	unsigned long usb_at;
+@@ -475,6 +480,8 @@ static int svooc_pps_setup(struct sc8547_svooc *sv)
+ 	p->joining = false;
+ 	p->join_drop_uv = 0;
+ 	p->joins = 0;
++	p->second_unworthy = false;
++	p->objects = 0;
+ 	p->landed_uv = 0;
+ 	p->usb_online = SVOOC_PPS_FIXED_ONLINE;
+ 	p->usb_at = jiffies;
+@@ -880,7 +887,7 @@ static void svooc_pps_work(struct work_struct *work)
+ 	int bat_failed = 0;
+ 	bool read_regs = false, regs_read = false, enter = false, enable = false;
+ 	bool stop_pump = false;
+-	bool write_ua = false;
++	bool write_ua = false, apdo_read = false;
+ 	int online = 0, usb_uv = 0, usb_ua = 0, req_uv = 0, req_ua = 0, min_uv, max_uv, max_ua;
+ 	unsigned int delay = SVOOC_PPS_BAT_MS;
+ 	int ret = 0, entry;
+@@ -980,6 +987,9 @@ static void svooc_pps_work(struct work_struct *work)
+ 		ret = svooc_set_input(sv, true);
+ 	if (!ret && read_usb)
+ 		ret = svooc_pps_read_usb(sv, &online, &usb_uv, &usb_ua);
++	/* The object again under our contract: a source may re-advertise mid-session. */
++	if (!ret && read_usb && state >= SVOOC_PPS_LIFT && state <= SVOOC_RUNNING)
++		apdo_read = !svooc_pps_read_apdo(sv, &min_uv, &max_uv, &max_ua);
+ 	if (!ret && read_bat) {
+ 		/* A failed gauge read keeps the last reading; the core bounds its age. */
+ 		bat_failed = svooc_read_battery(sv, &bat);
+@@ -1020,6 +1030,8 @@ static void svooc_pps_work(struct work_struct *work)
+ 		/* The second pump joins allowed, and worth it under this source. */
+ 		sv->second_held = !p->second_allowed ||
+ 				  !sc8547_direct_pps_join_worth(p->apdo_max_ua);
++		p->second_unworthy = p->second_allowed &&
++				     !sc8547_direct_pps_join_worth(p->apdo_max_ua);
+ 		if (!p->second_allowed)
+ 			dev_info(sv->dev, "PD PPS one pump: the second is not allowed\n");
+ 		else if (sv->second_held)
+@@ -1084,6 +1096,43 @@ static void svooc_pps_work(struct work_struct *work)
+ 			p->not_held = 0;
+ 			p->usb_offline = false;
+ 		}
++		/*
++		 * The source re-advertised (the Anker swaps a 3.3 A object for its
++		 * 5 A one when its other port is unloaded, F7b attempt 15,
++		 * 2026-11-06): a usable object is adopted and the laws follow it
++		 * from their next poll - the RDO down at once under a smaller one,
++		 * the pair allowed under one that buys its gain; an object the
++		 * session could not run under ends it as a moved contract does.
++		 */
++		if (apdo_read && min_uv != max_uv &&
++		    (min_uv != p->apdo_min_uv || max_uv != p->apdo_max_uv ||
++		     max_ua != p->apdo_max_ua)) {
++			if (!sc8547_direct_pps_apdo_usable(min_uv, max_uv, max_ua)) {
++				dev_warn(sv->dev, "PD PPS object changed to %d-%d mV %d mA, not usable (was %d-%d mV %d mA)\n",
++					 min_uv / 1000, max_uv / 1000, max_ua / 1000,
++					 p->apdo_min_uv / 1000, p->apdo_max_uv / 1000,
++					 p->apdo_max_ua / 1000);
++				ret = -ENOLINK;
++				goto stop;
++			}
++			dev_info(sv->dev, "PD PPS object changed: %d-%d mV %d mA (was %d-%d mV %d mA), adopted\n",
++				 min_uv / 1000, max_uv / 1000, max_ua / 1000,
++				 p->apdo_min_uv / 1000, p->apdo_max_uv / 1000,
++				 p->apdo_max_ua / 1000);
++			p->apdo_min_uv = min_uv;
++			p->apdo_max_uv = max_uv;
++			p->apdo_max_ua = max_ua;
++			p->cap_uv = sc8547_direct_pps_cap_uv(max_uv);
++			p->objects++;
++			/* A request over the new ceiling comes down with the next write. */
++			if (p->req_uv > p->cap_uv)
++				p->req_uv = p->cap_uv;
++			if (p->second_unworthy && sc8547_direct_pps_join_worth(max_ua)) {
++				p->second_unworthy = false;
++				sv->second_held = false;
++				dev_info(sv->dev, "PD PPS the pair is worth it under the new object: the second pump may join\n");
++			}
++		}
+ 	}
+ 	mutex_unlock(&sv->lock);
+ 
+@@ -1114,13 +1163,25 @@ static void svooc_pps_work(struct work_struct *work)
+ 			goto stop;
+ 		if (min_uv != p->apdo_min_uv || max_uv != p->apdo_max_uv ||
+ 		    max_ua != p->apdo_max_ua) {
+-			dev_warn(sv->dev, "PD PPS object changed at entry: %d-%d mV %d mA was %d-%d mV %d mA\n",
++			/* Changed under the entry: a usable object is the session's. */
++			if (!sc8547_direct_pps_apdo_usable(min_uv, max_uv, max_ua)) {
++				dev_warn(sv->dev, "PD PPS object changed at entry: %d-%d mV %d mA is not usable (was %d-%d mV %d mA)\n",
++					 min_uv / 1000, max_uv / 1000, max_ua / 1000,
++					 p->apdo_min_uv / 1000, p->apdo_max_uv / 1000,
++					 p->apdo_max_ua / 1000);
++				p->refused = true;
++				ret = -EPROTO;
++				goto stop;
++			}
++			dev_info(sv->dev, "PD PPS object changed at entry: %d-%d mV %d mA (was %d-%d mV %d mA), adopted\n",
+ 				 min_uv / 1000, max_uv / 1000, max_ua / 1000,
+ 				 p->apdo_min_uv / 1000, p->apdo_max_uv / 1000,
+ 				 p->apdo_max_ua / 1000);
+-			p->refused = true;
+-			ret = -EPROTO;
+-			goto stop;
++			p->apdo_min_uv = min_uv;
++			p->apdo_max_uv = max_uv;
++			p->apdo_max_ua = max_ua;
++			p->cap_uv = sc8547_direct_pps_cap_uv(max_uv);
++			p->objects++;
+ 		}
+ 		sv->bat = bat;
+ 		p->bat_at = jiffies;
+@@ -1788,9 +1849,9 @@ void svooc_pps_status(struct seq_file *s, struct sc8547_svooc *sv)
+ 		   mask == (SVOOC_PROTOCOL_VOOC | SVOOC_PROTOCOL_PPS) ? "," : "",
+ 		   mask & SVOOC_PROTOCOL_PPS ? "pps" : "", p->attempts, p->refused,
+ 		   sv->retries);
+-	seq_printf(s, "pps apdo %d-%d uV %d uA cap %d uV delta %d uV hold %u ms sweep %d uV\n",
+-		   p->apdo_min_uv, p->apdo_max_uv, p->apdo_max_ua, p->cap_uv, p->delta_uv,
+-		   p->hold_ms, p->sweep_uv);
++	seq_printf(s, "pps apdo %d-%d uV %d uA objects %u cap %d uV delta %d uV hold %u ms sweep %d uV\n",
++		   p->apdo_min_uv, p->apdo_max_uv, p->apdo_max_ua, p->objects, p->cap_uv,
++		   p->delta_uv, p->hold_ms, p->sweep_uv);
+ 	seq_printf(s, "pps request %d uV %d uA sent %d uV %d uA result %d rewrites %u steps %u overshoots %u\n",
+ 		   p->req_uv, p->req_ua, p->sent_uv, p->sent_ua, p->result, p->rewrites,
+ 		   p->steps, p->overshoots);
+-- 
+2.53.0
+
