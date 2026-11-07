@@ -4797,3 +4797,18 @@ had died twice in five minutes on the 3rd. What remains for kernel #52 is the ca
 Two more silent resets came earlier in the evening, at 19:34 and 20:57, both on battery and idle, with the same PS_HOLD warm
 signature in the PMIC's ring and the bootloader's log and nothing in the kernel's journal; seven in thirty-nine hours now. The
 bootloader's log partition keeps three events, so the boot census will pull it after each one.
+
+## 2026-11-07, morning — the first two Q32 soaks answer differently; kernel #52 flashed
+
+The night's first soak RAM-booted a test build with `clk_ignore_unused pd_ignore_unused regulator_ignore_unused`, the flags
+the Fedora port boots with, and the eighth silent reset came three hours and twenty minutes later, idle on battery, with the
+same PS_HOLD warm signature in the PMIC's event ring and the bootloader's log and nothing in the kernel's journal. Leaving
+unused clocks and power domains on is not what the resets are about. The second soak took the other half of the same
+hypothesis: the cores' retention idle state disabled at runtime, so that the clusters and the system power domain can never
+power down. Seven hours and forty minutes idle, then a day of use, and no reset so far. One quiet stretch is not proof, and
+the soak continues; the next cut is to re-enable the cores' retention and hold only the domain states off.
+
+Kernel #52 then went on in daylight by the usual steps: a RAM boot and its census, the flash to boot_b, the lock-in with the
+partition hash and boot_a untouched, the three charging modules installed over the backed-up #50 tree, and a normal reboot.
+The shipped SuperVOOC module now carries the PD PPS back-end, still opt-in through the protocols mask, and registers no
+thermal zone for the pumps' dies. A reset no longer removes the charging code from the tablet.
