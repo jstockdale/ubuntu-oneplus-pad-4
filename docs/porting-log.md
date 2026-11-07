@@ -4782,3 +4782,18 @@ Against the tablet's #50 module tree exactly three modules differ, the sc8547 tr
 flight module's source built once more. It waits for a RAM boot, then the flash, after the SuperVOOC re-test on the OEM
 charger. The protocols mask still defaults to vooc, so a PD PPS session remains an opt-in; making it automatic is a decision
 on its own, since it means a session nobody is watching every time a PPS source is plugged in.
+
+## 2026-11-06, night — the SuperVOOC re-test on the OEM brick passes on the C-series code; the flash gate for #52 is cleared
+
+The brick went in at 55 % on the flight modules that are kernel #52's charging code. The firmware typed it in nineteen seconds,
+the handshake on the corrected register map identified a 55 W adapter at 5.0 A at the first attempt, and both pumps switched and
+shared within eighty milliamps of each other for the whole run: ten amps into the battery at the start by the gauge, about 44 W
+at the input. The brick lowered its own output twice, to 4.15 A after five minutes and 3.08 A after fifteen, while the driver
+kept asking for 5.0 A; the taper from 4.40 V then stepped the request 4.0, 3.0, 2.0 and 1.5 A, and at 90 % the driver ended the
+session itself and the buck took the brick back at 5 V. Seventy-four minutes, 95 thousand protocol frames, no error, no fault, no
+re-ask, no connector above 47 °C, the cell under 30 °C, no register frame near the pumps' OCP, and no reset, where the same stage
+had died twice in five minutes on the 3rd. What remains for kernel #52 is the cable: a RAM boot, the lock-in, the flash.
+
+Two more silent resets came earlier in the evening, at 19:34 and 20:57, both on battery and idle, with the same PS_HOLD warm
+signature in the PMIC's ring and the bootloader's log and nothing in the kernel's journal; seven in thirty-nine hours now. The
+bootloader's log partition keeps three events, so the boot census will pull it after each one.
