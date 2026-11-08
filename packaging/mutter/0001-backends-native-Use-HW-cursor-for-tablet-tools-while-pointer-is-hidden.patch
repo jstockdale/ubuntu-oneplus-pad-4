@@ -1,0 +1,462 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Sat, 7 Nov 2026 12:00:00 -0800
+Subject: [PATCH] backends/native: Use HW cursor for tablet tools while pointer
+ is hidden
+
+With an active pen, the tablet tool cursor is composited into the primary
+plane on every motion, while the pointer cursor uses the KMS cursor plane.
+On a GPU that runtime-suspends between frames this makes the pen cursor lag
+by 150-250 ms, whereas the pointer cursor follows instantly.
+
+The native backend has a single cursor renderer able to drive the HW cursor
+plane (the native renderer); every other sprite gets a plain, software
+cursor renderer. Tablet tool input hides the pointer cursor, and the pointer
+sprite then releases the native renderer (is-unfocus-inhibited-changed).
+However, meta_backend_get_cursor_renderer() is called for the pointer sprite
+on every frame (scanout candidate lookup) and by screen casts, so the hidden
+pointer sprite reclaims the vacant native renderer right away. The tablet
+sprite thus nearly always ends up with a software renderer, while the cursor
+plane shows the hidden pointer's empty cursor.
+
+Change the ownership rules of the native renderer:
+
+ - A vacant native renderer still goes to the first sprite asking for it,
+   so nothing changes on devices without tablets.
+ - A tablet sprite takes the native renderer from the pointer sprite while
+   the pointer cursor is hidden.
+ - The pointer sprite takes it back as soon as the pointer cursor is
+   visible again; the tablet sprite then continues in software.
+
+On a hand-over, the previous owner gets a software renderer before the
+native renderer moves, and the new owner's software renderer is only dropped
+afterwards, so no cursor goes missing in between.
+
+Setting the sprite of a cursor renderer now takes over the position and
+cursor of the new sprite right away, and forgets the previous sprite's
+cursor, so a renderer moved between sprites does not show the old cursor
+at the old position until the next event, and a released renderer does not
+bring back a stale cursor on a later forced update. The native renderer
+also invalidates its HW cursor state when its sprite changes, so the cursor
+plane is re-evaluated at the new sprite's position even if both sprites
+happen to use the same cursor.
+
+Wayland cursor surfaces cache the renderer of the sprite they were set for,
+for buffer updates and frame callbacks. A new "sprite-moved" signal, emitted
+on the renderers involved in a hand-over, lets them follow their sprite to
+its new renderer, so e.g. Xwayland tablet tool cursors keep receiving frame
+callbacks.
+
+There is still a single native renderer per seat, so devices with a single
+cursor plane per CRTC are unaffected.
+
+Related: https://gitlab.gnome.org/GNOME/mutter/-/issues/4097
+Related: https://gitlab.gnome.org/GNOME/mutter/-/merge_requests/5126
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ src/backends/meta-cursor-renderer.c           |  64 +++++++-
+ src/backends/meta-cursor-renderer.h           |   4 +
+ .../native/meta-cursor-renderer-native.c      |   7 +
+ src/backends/native/meta-seat-native.c        | 148 +++++++++++++++---
+ src/wayland/meta-wayland-cursor-surface.c     |  37 +++++
+ 5 files changed, 228 insertions(+), 32 deletions(-)
+
+diff --git a/src/backends/meta-cursor-renderer.c b/src/backends/meta-cursor-renderer.c
+index 3ccd48c..c0ef4a9 100644
+--- a/src/backends/meta-cursor-renderer.c
++++ b/src/backends/meta-cursor-renderer.c
+@@ -27,6 +27,7 @@
+ #include <math.h>
+ 
+ #include "backends/meta-backend-private.h"
++#include "backends/meta-cursor-tracker-private.h"
+ #include "backends/meta-logical-monitor-private.h"
+ #include "backends/meta-stage-private.h"
+ #include "clutter/clutter.h"
+@@ -74,6 +75,7 @@ typedef struct _MetaCursorRendererPrivate MetaCursorRendererPrivate;
+ enum
+ {
+   CURSOR_PAINTED,
++  SPRITE_MOVED,
+   LAST_SIGNAL
+ };
+ static guint signals[LAST_SIGNAL];
+@@ -104,6 +106,19 @@ meta_cursor_renderer_emit_painted (MetaCursorRenderer *renderer,
+                  stage_view, view_frame_counter);
+ }
+ 
++/*
++ * Emitted on @renderer by the backend when it hands @sprite over to
++ * @new_renderer (e.g. to or from the renderer driving the HW cursor plane),
++ * so that users caching the renderer of a sprite can follow it.
++ */
++void
++meta_cursor_renderer_emit_sprite_moved (MetaCursorRenderer *renderer,
++                                        ClutterSprite      *sprite,
++                                        MetaCursorRenderer *new_renderer)
++{
++  g_signal_emit (renderer, signals[SPRITE_MOVED], 0, sprite, new_renderer);
++}
++
+ static void
+ align_cursor_position (MetaCursorRenderer *renderer,
+                        graphene_rect_t    *rect)
+@@ -338,6 +353,14 @@ meta_cursor_renderer_class_init (MetaCursorRendererClass *klass)
+                                           G_TYPE_POINTER,
+                                           CLUTTER_TYPE_STAGE_VIEW,
+                                           G_TYPE_INT64);
++  signals[SPRITE_MOVED] = g_signal_new ("sprite-moved",
++                                        G_TYPE_FROM_CLASS (klass),
++                                        G_SIGNAL_RUN_LAST,
++                                        0,
++                                        NULL, NULL, NULL,
++                                        G_TYPE_NONE, 2,
++                                        CLUTTER_TYPE_SPRITE,
++                                        META_TYPE_CURSOR_RENDERER);
+ }
+ 
+ static void
+@@ -573,7 +596,7 @@ meta_cursor_renderer_set_sprite (MetaCursorRenderer *renderer,
+ {
+   MetaCursorRendererPrivate *priv =
+     meta_cursor_renderer_get_instance_private (renderer);
+-  ClutterCursor *cursor;
++  ClutterCursor *cursor = NULL;
+ 
+   g_set_object (&priv->sprite, sprite);
+ 
+@@ -582,13 +605,40 @@ meta_cursor_renderer_set_sprite (MetaCursorRenderer *renderer,
+ 
+   if (priv->sprite)
+     {
+-      cursor = clutter_sprite_get_cursor (sprite);
+-      meta_cursor_renderer_update_cursor (renderer, cursor);
+-    }
+-  else
+-    {
+-      meta_cursor_renderer_update_cursor (renderer, NULL);
++      ClutterBackend *clutter_backend =
++        meta_backend_get_clutter_backend (priv->backend);
++      ClutterSeat *seat = clutter_backend_get_default_seat (clutter_backend);
++      graphene_point_t pos =
++        GRAPHENE_POINT_INIT (priv->current_x, priv->current_y);
++
++      /* The renderer may have been handed over from another sprite: take
++       * the position and cursor of the new sprite right away, instead of
++       * showing the previous sprite's cursor until the next update.
++       */
++      if (clutter_seat_query_state (seat, priv->sprite, &pos, NULL))
++        {
++          priv->current_x = pos.x;
++          priv->current_y = pos.y;
++        }
++
++      /* As in MetaSprite, no pointer cursor while the pointer is hidden */
++      if (clutter_sprite_get_role (sprite) == CLUTTER_SPRITE_ROLE_POINTER)
++        {
++          MetaCursorTracker *cursor_tracker =
++            meta_backend_get_cursor_tracker (priv->backend);
++
++          if (!cursor_tracker ||
++              meta_cursor_tracker_get_pointer_visible (cursor_tracker))
++            cursor = clutter_sprite_get_cursor (sprite);
++        }
++      else
++        {
++          cursor = clutter_sprite_get_cursor (sprite);
++        }
+     }
++
++  g_set_object (&priv->displayed_cursor, cursor);
++  meta_cursor_renderer_update_cursor (renderer, cursor);
+ }
+ 
+ MetaBackend *
+diff --git a/src/backends/meta-cursor-renderer.h b/src/backends/meta-cursor-renderer.h
+index 6980cef..c753a80 100644
+--- a/src/backends/meta-cursor-renderer.h
++++ b/src/backends/meta-cursor-renderer.h
+@@ -74,6 +74,10 @@ void meta_cursor_renderer_emit_painted (MetaCursorRenderer *renderer,
+                                         ClutterStageView   *stage_view,
+                                         int64_t             view_frame_counter);
+ 
++void meta_cursor_renderer_emit_sprite_moved (MetaCursorRenderer *renderer,
++                                             ClutterSprite      *sprite,
++                                             MetaCursorRenderer *new_renderer);
++
+ ClutterSprite * meta_cursor_renderer_get_sprite (MetaCursorRenderer *renderer);
+ 
+ void meta_cursor_renderer_set_sprite (MetaCursorRenderer *renderer,
+diff --git a/src/backends/native/meta-cursor-renderer-native.c b/src/backends/native/meta-cursor-renderer-native.c
+index 20218b0..b97d1ad 100644
+--- a/src/backends/native/meta-cursor-renderer-native.c
++++ b/src/backends/native/meta-cursor-renderer-native.c
+@@ -356,6 +356,13 @@ meta_cursor_renderer_native_update_sprite (MetaCursorRenderer *cursor_renderer,
+   meta_kms_cursor_manager_set_query_func (kms_cursor_manager,
+                                           query_cursor_position_in_kms_impl,
+                                           data, g_free);
++
++  /* The cursor plane now follows a different sprite. Make the next cursor
++   * update re-upload the cursor to the CRTCs, so that the KMS cursor manager
++   * re-evaluates the plane with the new sprite's position right away, even
++   * if both sprites happen to show the same cursor.
++   */
++  meta_cursor_renderer_native_invalidate_gpu_state (cursor_renderer_native);
+ }
+ 
+ static gboolean
+diff --git a/src/backends/native/meta-seat-native.c b/src/backends/native/meta-seat-native.c
+index 3232bc6..610c995 100644
+--- a/src/backends/native/meta-seat-native.c
++++ b/src/backends/native/meta-seat-native.c
+@@ -806,6 +806,123 @@ meta_seat_native_set_pointer_constraint (MetaSeatNative            *seat,
+   meta_seat_impl_set_pointer_constraint (seat->impl, constraint_impl);
+ }
+ 
++static MetaCursorRenderer *
++ensure_secondary_cursor_renderer (MetaSeatNative *seat_native,
++                                  ClutterSprite  *sprite)
++{
++  MetaCursorRenderer *secondary_renderer;
++
++  secondary_renderer = g_hash_table_lookup (seat_native->secondary_cursor_renderers,
++                                            sprite);
++
++  if (!secondary_renderer)
++    {
++      secondary_renderer = meta_cursor_renderer_new (seat_native->backend);
++      g_hash_table_insert (seat_native->secondary_cursor_renderers,
++                           sprite, secondary_renderer);
++
++      meta_cursor_renderer_set_sprite (secondary_renderer, sprite);
++    }
++
++  return secondary_renderer;
++}
++
++static gboolean
++is_pointer_cursor_visible (MetaSeatNative *seat_native)
++{
++  MetaCursorTracker *cursor_tracker =
++    meta_backend_get_cursor_tracker (seat_native->backend);
++
++  return !cursor_tracker ||
++         meta_cursor_tracker_get_pointer_visible (cursor_tracker);
++}
++
++static gboolean
++sprite_may_take_native_cursor_renderer (MetaSeatNative *seat_native,
++                                        ClutterSprite  *sprite,
++                                        ClutterSprite  *native_renderer_owner)
++{
++  /* A vacant native renderer goes to the first sprite asking for it */
++  if (!native_renderer_owner)
++    return TRUE;
++
++  switch (clutter_sprite_get_role (sprite))
++    {
++    case CLUTTER_SPRITE_ROLE_POINTER:
++      /* The pointer takes the native renderer back as soon as its cursor
++       * is visible again, e.g. after mouse or touchpad input while a
++       * tablet tool is still in proximity.
++       */
++      return is_pointer_cursor_visible (seat_native);
++    case CLUTTER_SPRITE_ROLE_TABLET:
++      /* While the pointer cursor is hidden (tablet tool input hides it),
++       * a tablet tool may take the native renderer, so its cursor is shown
++       * on the HW cursor plane instead of being composited in software.
++       */
++      return (clutter_sprite_get_role (native_renderer_owner) ==
++              CLUTTER_SPRITE_ROLE_POINTER &&
++              !is_pointer_cursor_visible (seat_native));
++    case CLUTTER_SPRITE_ROLE_TOUCHPOINT:
++      return FALSE;
++    }
++
++  return FALSE;
++}
++
++static void
++hand_over_native_cursor_renderer (MetaSeatNative *seat_native,
++                                  ClutterSprite  *sprite)
++{
++  MetaCursorRenderer *native_renderer = seat_native->cursor_renderer;
++  g_autoptr (ClutterSprite) previous_owner = NULL;
++  MetaCursorRenderer *previous_owner_renderer = NULL;
++  MetaCursorRenderer *replaced_renderer = NULL;
++
++  g_set_object (&previous_owner,
++                meta_cursor_renderer_get_sprite (native_renderer));
++
++  meta_topic (META_DEBUG_INPUT,
++              "Handing over native cursor renderer from sprite %p (role %d) "
++              "to sprite %p (role %d)",
++              (gpointer) previous_owner,
++              previous_owner ? (int) clutter_sprite_get_role (previous_owner) : -1,
++              (gpointer) sprite,
++              (int) clutter_sprite_get_role (sprite));
++
++  /* Detach the software renderer used by this sprite so far, but only drop
++   * it once the native renderer took over, so the sprite's cursor never
++   * goes missing in between.
++   */
++  g_hash_table_steal_extended (seat_native->secondary_cursor_renderers,
++                               sprite, NULL,
++                               (gpointer *) &replaced_renderer);
++
++  /* The previous owner keeps showing its cursor, now in software */
++  if (previous_owner)
++    {
++      previous_owner_renderer =
++        ensure_secondary_cursor_renderer (seat_native, previous_owner);
++    }
++
++  meta_cursor_renderer_set_sprite (native_renderer, sprite);
++
++  /* Let users of the renderers (e.g. Wayland cursor surfaces) follow */
++  if (previous_owner)
++    {
++      meta_cursor_renderer_emit_sprite_moved (native_renderer,
++                                              previous_owner,
++                                              previous_owner_renderer);
++    }
++
++  if (replaced_renderer)
++    {
++      meta_cursor_renderer_emit_sprite_moved (replaced_renderer,
++                                              sprite,
++                                              native_renderer);
++      drop_cursor_renderer (replaced_renderer);
++    }
++}
++
+ MetaCursorRenderer *
+ meta_seat_native_maybe_ensure_cursor_renderer (MetaSeatNative *seat_native,
+                                                ClutterSprite  *sprite)
+@@ -828,36 +945,17 @@ meta_seat_native_maybe_ensure_cursor_renderer (MetaSeatNative *seat_native,
+   native_renderer_owner =
+     meta_cursor_renderer_get_sprite (seat_native->cursor_renderer);
+ 
+-  if (!native_renderer_owner)
+-    {
+-      /* Hand over the native renderer to this sprite */
+-      g_hash_table_remove (seat_native->secondary_cursor_renderers, sprite);
+-      meta_cursor_renderer_set_sprite (seat_native->cursor_renderer, sprite);
++  if (native_renderer_owner == sprite)
++    return seat_native->cursor_renderer;
+ 
+-      return seat_native->cursor_renderer;
+-    }
+-  else if (native_renderer_owner == sprite)
++  if (sprite_may_take_native_cursor_renderer (seat_native, sprite,
++                                              native_renderer_owner))
+     {
++      hand_over_native_cursor_renderer (seat_native, sprite);
+       return seat_native->cursor_renderer;
+     }
+-  else
+-    {
+-      MetaCursorRenderer *secondary_renderer;
+-
+-      secondary_renderer = g_hash_table_lookup (seat_native->secondary_cursor_renderers,
+-                                                sprite);
+ 
+-      if (!secondary_renderer)
+-        {
+-          secondary_renderer = meta_cursor_renderer_new (seat_native->backend);
+-          g_hash_table_insert (seat_native->secondary_cursor_renderers,
+-                               sprite, secondary_renderer);
+-
+-          meta_cursor_renderer_set_sprite (secondary_renderer, sprite);
+-        }
+-
+-      return secondary_renderer;
+-    }
++  return ensure_secondary_cursor_renderer (seat_native, sprite);
+ }
+ 
+ void
+diff --git a/src/wayland/meta-wayland-cursor-surface.c b/src/wayland/meta-wayland-cursor-surface.c
+index dd0d92f..66dcba5 100644
+--- a/src/wayland/meta-wayland-cursor-surface.c
++++ b/src/wayland/meta-wayland-cursor-surface.c
+@@ -41,6 +41,10 @@ struct _MetaWaylandCursorSurfacePrivate
+   MetaWaylandBuffer *buffer;
+   struct wl_list frame_callbacks;
+   gulong cursor_painted_handler_id;
++
++  /* The sprite the cursor renderer was assigned for */
++  ClutterSprite *sprite;
++  gulong sprite_moved_handler_id;
+ };
+ 
+ G_DEFINE_TYPE_WITH_PRIVATE (MetaWaylandCursorSurface,
+@@ -270,6 +274,12 @@ meta_wayland_cursor_surface_dispose (GObject *object)
+   wl_list_for_each_safe (cb, next, &priv->frame_callbacks, link)
+     wl_resource_destroy (cb->resource);
+ 
++  if (priv->cursor_renderer)
++    {
++      g_clear_signal_handler (&priv->sprite_moved_handler_id,
++                              priv->cursor_renderer);
++    }
++  g_clear_weak_pointer (&priv->sprite);
+   g_clear_object (&priv->cursor_renderer);
+   g_clear_object (&priv->cursor_sprite);
+ 
+@@ -417,6 +427,25 @@ on_cursor_painted (MetaCursorRenderer       *renderer,
+                                                  cursor_surface);
+ }
+ 
++static void
++on_sprite_moved (MetaCursorRenderer       *renderer,
++                 ClutterSprite            *sprite,
++                 MetaCursorRenderer       *new_renderer,
++                 MetaWaylandCursorSurface *cursor_surface)
++{
++  MetaWaylandCursorSurfacePrivate *priv =
++    meta_wayland_cursor_surface_get_instance_private (cursor_surface);
++
++  /* The backend handed the sprite of this cursor over to another cursor
++   * renderer (e.g. the one driving the HW cursor plane), follow it so that
++   * buffer updates and frame callbacks keep working.
++   */
++  if (!priv->sprite || sprite != priv->sprite)
++    return;
++
++  meta_wayland_cursor_surface_set_renderer (cursor_surface, new_renderer);
++}
++
+ void
+ meta_wayland_cursor_surface_set_renderer (MetaWaylandCursorSurface *cursor_surface,
+                                           MetaCursorRenderer       *renderer)
+@@ -435,6 +464,8 @@ meta_wayland_cursor_surface_set_renderer (MetaWaylandCursorSurface *cursor_surfa
+     {
+       g_clear_signal_handler (&priv->cursor_painted_handler_id,
+                               priv->cursor_renderer);
++      g_clear_signal_handler (&priv->sprite_moved_handler_id,
++                              priv->cursor_renderer);
+       g_object_unref (priv->cursor_renderer);
+     }
+   if (renderer)
+@@ -442,9 +473,15 @@ meta_wayland_cursor_surface_set_renderer (MetaWaylandCursorSurface *cursor_surfa
+       priv->cursor_painted_handler_id =
+         g_signal_connect_object (renderer, "cursor-painted",
+                                  G_CALLBACK (on_cursor_painted), cursor_surface, 0);
++      priv->sprite_moved_handler_id =
++        g_signal_connect_object (renderer, "sprite-moved",
++                                 G_CALLBACK (on_sprite_moved),
++                                 cursor_surface, 0);
+       g_object_ref (renderer);
+     }
+ 
++  g_set_weak_pointer (&priv->sprite,
++                      renderer ? meta_cursor_renderer_get_sprite (renderer) : NULL);
+   priv->cursor_renderer = renderer;
+   update_cursor_sprite_texture (cursor_surface);
+   meta_wayland_surface_notify_preferred_scale_monitor (surface);
+-- 
+2.53.0
+

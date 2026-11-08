@@ -4846,3 +4846,15 @@ userspace stand-in through uinput confirmed the classification first; the real m
 the switch reading "keyboard docked" the moment the dock answered. Detaching the keyboard puts the shell back into touch
 mode, where the on-screen keyboard belongs. The owner confirmed it: with the keyboard docked the on-screen keyboard
 stays down.
+
+## 2026-11-07, night — the pen rides the hardware cursor plane
+
+The second half of the cursor lag was the compositor's. mutter 50.1 keeps one native cursor renderer per seat, and
+the hidden mouse pointer re-claims it every frame, so a pen's cursor is always composited a frame behind the pen.
+A patch to the seat's ownership rules hands the renderer to a tablet sprite while the pointer is hidden and back
+when it shows, with the hand-over ordered so no frame lacks or doubles a cursor and a new signal so Wayland cursor
+surfaces follow their sprite. Three independent reviewers found no defect in it; the one confirmed item is a race
+mutter 50.1 already has on tablet device removal, now exposed more often, left for a second patch. Built on the
+tablet in three minutes as 50.1-0ubuntu2.5+pen1, installed and held with the stock packages kept for rollback.
+The proof came from the display controller itself: sampled at 10 Hz, cursor plane 94 followed the hovering pen,
+went empty when it lifted, and took the arrow back when the touchpad moved. The owner felt no lag at all.
