@@ -1,0 +1,195 @@
+From 83b42524a260741b32e37786eaec5b1c69f9601b Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Sat, 7 Nov 2026 16:42:55 -0800
+Subject: [PATCH] Input: nt36536: double tap on the blank screen wakes it
+
+On the panel's blank the driver disabled its interrupt and set up, but never
+sent, the deep sleep command; the display's power cut turned the controller
+off anyway. Now, with the module parameter gesture_wake (default on) and the
+panel driver keeping the IC powered (touch_alive), the blank turns the pen
+scan off and puts the controller into the firmware's black-screen gesture
+mode (the vendor driver's command 0x13, acknowledged like any host
+command), leaves the interrupt on and marks it a wake source. A report in
+that mode whose gesture is the double tap (15) is reported as a press and
+release of KEY_WAKEUP on a small key device of its own, "NVTCapacitiveWake",
+so that the compositor sees a key and not a touch, with a PM wakeup event
+for a suspended system; nothing else is reported while the display is off.
+The firmware recovery re-arms the gesture mode while blanked, and the resume
+clears it before the firmware download. With gesture_wake off the blank
+writes the deep sleep command it always meant to.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ drivers/input/touchscreen/nt36536/nt36xxx.c | 92 +++++++++++++++++++--
+ drivers/input/touchscreen/nt36536/nt36xxx.h |  2 +
+ 2 files changed, 89 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/input/touchscreen/nt36536/nt36xxx.c b/drivers/input/touchscreen/nt36536/nt36xxx.c
+index 6d28f8b06948..8345728044fc 100644
+--- a/drivers/input/touchscreen/nt36536/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36536/nt36xxx.c
+@@ -175,6 +175,37 @@ static const struct kernel_param_ops nvt_pen_type_ops = {
+ module_param_cb(pen_type, &nvt_pen_type_ops, &pen_type, 0644);
+ MODULE_PARM_DESC(pen_type, "pen protocol to scan for: 1 (default) .. 6, 0 = off");
+ 
++/*
++ * Double tap to wake. On the panel's blank the controller is left in the
++ * firmware's black-screen gesture mode - the vendor driver's command 0x13,
++ * after the pen scan is turned off - with its interrupt alive, and a double
++ * tap on the dark glass (gesture 15) is reported as KEY_WAKEUP on a key device
++ * of its own, so that the compositor sees a key and not a touch. The display
++ * driver IC must stay powered through the blank for it (the panel driver's
++ * touch_alive); with gesture_wake off the blank writes the deep sleep command.
++ */
++static bool gesture_wake = true;
++module_param(gesture_wake, bool, 0644);
++MODULE_PARM_DESC(gesture_wake, "double tap on the blank screen wakes it (default on)");
++#define NVT_CMD_DEEP_SLEEP	0x11
++#define NVT_CMD_BLACK_GESTURE	0x13
++#define NVT_GESTURE_DOUBLE_TAP	15
++
++/* ts->lock held, the firmware running: the pen scan off, then the gesture mode */
++static int32_t nvt_gesture_arm(void)
++{
++	static const uint8_t pen_off[2] = { NVT_HOST_CMD_EXT, NVT_EXT_PEN_OFF };
++	static const uint8_t gesture[2] = { NVT_CMD_BLACK_GESTURE, 0 };
++	int32_t ret;
++
++	if (ts->pen_support)
++		nvt_host_cmd(pen_off, 2);
++	ret = nvt_host_cmd(gesture, 1);
++	if (!ret)
++		msleep(50);
++	return ret;
++}
++
+ /* an uplink frame from the interrupt thread (ts->lock held); d is point_data */
+ static void nvt_pen_uplink_frame(const uint8_t *d)
+ {
+@@ -1311,7 +1342,12 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
+ 		release_touch_event();
+ 		release_pen_event();
+ 		nvt_update_firmware(ts->fw_name);
+-		nvt_pen_mode();
++		if (ts->gesture_armed) {
++			if (nvt_gesture_arm())
++				NVT_ERR("gesture mode not re-armed after the recovery\n");
++		} else {
++			nvt_pen_mode();
++		}
+ 		goto XFER_ERROR;
+ 	}
+ #endif /* #if NVT_TOUCH_WDT_RECOVERY */
+@@ -1321,6 +1357,19 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
+ 		goto XFER_ERROR;
+ 	}
+ 
++	/* through the blank only the wake-up gesture is reported; no contacts */
++	if (ts->gesture_armed) {
++		if ((point_data[1] >> 3) == NVT_GESTURE_DOUBLE_TAP) {
++			NVT_LOG("double tap on the blank screen: wake\n");
++			pm_wakeup_event(&ts->client->dev, 0);
++			input_report_key(ts->wake_input_dev, KEY_WAKEUP, 1);
++			input_sync(ts->wake_input_dev);
++			input_report_key(ts->wake_input_dev, KEY_WAKEUP, 0);
++			input_sync(ts->wake_input_dev);
++		}
++		goto XFER_ERROR;
++	}
++
+ 	/* a pen protocol frame carries no touch data: its payload would parse as contacts */
+ 	if (ts->pen_support && (point_data[1] >> 3) == NVT_PEN_PROTO_ID) {
+ 		nvt_pen_uplink_frame(point_data);
+@@ -1859,6 +1908,19 @@ static int32_t nvt_ts_probe(struct spi_device *client)
+ 		}
+ 	} /* if (ts->pen_support) */
+ 
++	//---the wake-up gesture's key device---
++	ts->wake_input_dev = devm_input_allocate_device(&client->dev);
++	if (ts->wake_input_dev) {
++		ts->wake_input_dev->name = "NVTCapacitiveWake";
++		ts->wake_input_dev->id.bustype = BUS_SPI;
++		input_set_capability(ts->wake_input_dev, EV_KEY, KEY_WAKEUP);
++		if (input_register_device(ts->wake_input_dev)) {
++			NVT_ERR("register the wake input device failed\n");
++			ts->wake_input_dev = NULL;
++		}
++	}
++	device_init_wakeup(&client->dev, true);
++
+ 	//---set int-pin & request irq---
+ 	client->irq = gpio_to_irq(ts->irq_gpio);
+ 	if (client->irq) {
+@@ -2062,6 +2124,7 @@ static int32_t nvt_ts_suspend(struct device *dev)
+ {
+ 	uint8_t buf[4] = {0};
+ 	uint32_t i = 0;
++	bool armed;
+ 
+ 	if (!bTouchIsAwake) {
+ 		NVT_LOG("Touch is already suspend\n");
+@@ -2071,7 +2134,9 @@ static int32_t nvt_ts_suspend(struct device *dev)
+ 	pm_stay_awake(dev);
+ 	ts->ic_state = NVT_IC_SUSPEND_IN;
+ 
+-	nvt_irq_enable(false);
++	armed = gesture_wake && ts->wake_input_dev;
++	if (!armed)
++		nvt_irq_enable(false);
+ 
+ 	mutex_lock(&ts->lock);
+ 
+@@ -2079,9 +2144,22 @@ static int32_t nvt_ts_suspend(struct device *dev)
+ 
+ 	bTouchIsAwake = 0;
+ 
+-	/*---write command to enter "deep sleep mode"---*/
+-	buf[0] = EVENT_MAP_HOST_CMD;
+-	buf[1] = 0x11;
++	if (armed && nvt_gesture_arm()) {
++		NVT_ERR("black-screen gesture mode refused: deep sleep instead\n");
++		armed = false;
++		nvt_irq_enable(false);
++	}
++	if (armed) {
++		ts->gesture_armed = true;
++		enable_irq_wake(ts->client->irq);
++		NVT_LOG("black-screen gesture mode armed: a double tap wakes\n");
++	} else {
++		/*---write command to enter "deep sleep mode" (not acknowledged)---*/
++		nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
++		buf[0] = EVENT_MAP_HOST_CMD;
++		buf[1] = NVT_CMD_DEEP_SLEEP;
++		CTP_SPI_WRITE(ts->client, buf, 2);
++	}
+ 	mutex_unlock(&ts->lock);
+ 
+ 	/* release all touches */
+@@ -2152,6 +2230,10 @@ static int32_t nvt_ts_resume(struct device *dev)
+ 	NVT_LOG("start\n");
+ 
+ 	ts->ic_state = NVT_IC_RESUME_IN;
++	if (ts->gesture_armed) {
++		ts->gesture_armed = false;
++		disable_irq_wake(ts->client->irq);
++	}
+ 
+ 	// please make sure display reset(RESX) sequence and mipi dsi cmds sent before this
+ 	if (nvt_update_firmware(ts->fw_name)) {
+diff --git a/drivers/input/touchscreen/nt36536/nt36xxx.h b/drivers/input/touchscreen/nt36536/nt36xxx.h
+index 88c92049969e..36daedc053cc 100644
+--- a/drivers/input/touchscreen/nt36536/nt36xxx.h
++++ b/drivers/input/touchscreen/nt36536/nt36xxx.h
+@@ -153,6 +153,8 @@ struct nvt_ts_data {
+ 	struct delayed_work pen_out_work;	/* the deferred proximity-out, nvt_pen_out_work() */
+ 	bool pen_in_prox;
+ 	bool pen_out_pending;
++	struct input_dev *wake_input_dev;	/* KEY_WAKEUP from the black-screen double tap */
++	bool gesture_armed;			/* the controller is in gesture mode through the blank */
+ 	int8_t pen_phys[32];
+ 	int result_type;
+ 	int panel_index;
+-- 
+2.53.0
+
