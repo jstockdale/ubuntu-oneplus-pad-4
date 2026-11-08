@@ -100,3 +100,6 @@ could leave the sprite parked until its first motion.
 
 Test: hover the pen, lift it away, short-press the power key (lock + suspend), wake: no pen cursor. Then the same
 with the pen still hovering: its cursor must still be there and follow. Then rotate the tablet with the pen away.
+**PASS 2026-11-07 23:00** (installed and held 22:50): parked pen + lock/suspend/resume: no ghost; hovering pen: cursor
+kept and following. The rotation part could not run: the tablet has no accelerometer on the Linux side yet (sensors
+rung, docs/sensors-plan.md).
