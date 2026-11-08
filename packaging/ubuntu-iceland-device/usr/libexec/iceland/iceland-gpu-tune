@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# OnePlus Pad 4: apply the GPU power tune from /etc/iceland/gpu.conf (see it
+# for the why). Idempotent; runs at boot and may be run by hand after editing
+# the file. Logs under the tag iceland-gpu-tune.
+set -u
+CONF=/etc/iceland/gpu.conf
+log() { logger -t iceland-gpu-tune -p "user.$1" -- "$2"; }
+
+autosuspend_delay_ms=0; min_freq_hz=0
+[ -r "$CONF" ] && . "$CONF"
+
+# the GPU: the devfreq device named *.gpu, its platform device behind it
+i=0
+while [ -z "$(ls -d /sys/class/devfreq/*.gpu 2>/dev/null)" ] && [ "$i" -lt 30 ]; do sleep 1; i=$((i + 1)); done
+devfreq=$(ls -d /sys/class/devfreq/*.gpu 2>/dev/null | head -1)
+[ -n "$devfreq" ] || { log warning "no GPU devfreq device after ${i} s; nothing applied"; exit 0; }
+gpu=$(readlink -f "$devfreq/device")
+
+if [ "${autosuspend_delay_ms:-0}" -gt 0 ] && [ -w "$gpu/power/autosuspend_delay_ms" ]; then
+	echo auto > "$gpu/power/control" 2>/dev/null
+	if echo "$autosuspend_delay_ms" > "$gpu/power/autosuspend_delay_ms" 2>/dev/null; then
+		log info "GPU autosuspend delay $(cat "$gpu/power/autosuspend_delay_ms") ms (control $(cat "$gpu/power/control"))"
+	else
+		log err "could not set autosuspend_delay_ms=$autosuspend_delay_ms on $gpu"
+	fi
+fi
+if [ "${min_freq_hz:-0}" -gt 0 ] && [ -w "$devfreq/min_freq" ]; then
+	if echo "$min_freq_hz" > "$devfreq/min_freq" 2>/dev/null; then
+		log info "GPU devfreq floor $(cat "$devfreq/min_freq") Hz (governor $(cat "$devfreq/governor"))"
+	else
+		log err "could not set min_freq=$min_freq_hz on $devfreq (available: $(cat "$devfreq/available_frequencies" | tr '\n' ' '))"
+	fi
+fi
+exit 0

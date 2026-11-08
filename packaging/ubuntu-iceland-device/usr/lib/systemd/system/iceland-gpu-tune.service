@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# OnePlus Pad 4: the GPU power tune from /etc/iceland/gpu.conf (a longer
+# runtime-suspend delay and a modest clock floor for the Adreno, for the
+# cursor's and small redraws' latency). See /usr/libexec/iceland/iceland-gpu-tune.
+[Unit]
+Description=OnePlus Pad 4 GPU power tune
+After=systemd-udev-trigger.service
+DefaultDependencies=no
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/iceland/iceland-gpu-tune
+RemainAfterExit=no
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target
