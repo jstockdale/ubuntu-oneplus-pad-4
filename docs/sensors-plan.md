@@ -62,6 +62,8 @@ Legend: **[V]** verified in a tree/image/config we hold (cited file:line);
 **[W]** web/archive fact (packages.ubuntu.com / sources.debian.org, checked
 2026-11-01).
 
+> **Status 2026-11-07 23:20 — S0 and S1 done.** S0 recon on flashed #56: only `fastrpc-adsp-secure` for the ADSP (G1 stands), fastrpc/qrtr/qcom_pd_mapper loaded, ADSP running, qrtr-lookup works. S1: `scripts/make-dsp-tree.sh` assembles the tree (553 files, 31 MB: 95 configs, 14 odm, 83 DSP libs, this unit's 352 registry entries, Fedora's 8 socinfo values) into out/dsp-tree (private, outside the repo); three debs built on the tablet into out/packages/sensors/: libssc 0.4.4-2~iceland1, iio-sensor-proxy 3.9-1~iceland1 (ssc enabled), hexagonrpc 0.5.0+git598b591-0~iceland1 (Debian experimental's packaging on the Fedora pin + its two patches; debhelper compat 13; symbols regenerated for the renamed API). Kernel 0113 (G1) is committed in the worktree and held in build/sensors-work/held/ until S3. Debian's hexagonrpcd unit is `hexagonrpcd.service` with a wrapper, so the S3 drop-in targets that name, not Fedora's. Next: S2 (first attach via the secure node, needs a reboot and the owner in the early window).
+
 ## Safety rails (non-negotiable, inherited + sensors-specific)
 
 - **RAM boots for every kernel change; nothing flashed for sensor testing.**
