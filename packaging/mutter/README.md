@@ -74,3 +74,29 @@ critical; each cycle the plane emptied for a sample or two, then the recreated t
 renderer ("Handing over ... (role -1) to sprite ... (role 1)", then "Realizing HW cursor") within two seconds.
 Benign noise: logind "DeviceNotTaken" for the vanished touchscreen node, and one libinput pressure-offset note
 at a re-probe.
+
+## +pen3: the ghost pen cursor after lock, resume or rotation
+
+`0003-clutter-stage-Do-not-re-pick-a-tablet-sprite-whose-t.patch` fixes a stock 50.1 behaviour the hardware
+cursor made more visible. A pen's sprite outlives proximity, parked at its last coordinates; every re-pick of all
+sprites after a relayout (the lock screen appearing, a resume from suspend, monitors-changed, rotation) and
+meta-backend's update_cursors on monitors-changed handed the parked sprite a focus actor and a cursor again, so a
+pen cursor appeared at the old position with the pen nowhere near the tablet (observed 2026-11-07 20:51: power key
+→ lock + suspend → the cursor came up with the screen on the hardware plane, moved to software when the touchpad
+took the plane, and stayed). The patch gives ClutterSprite a `parked` flag: set in clutter_stage_emit_event right
+after the PROXIMITY_OUT focus clear, cleared by any event from the tool (proximity-in, motion, button).
+clutter_stage_pick_and_update_sprite returns early for a parked sprite (covering every re-pick caller),
+update_devices_in_view_foreach_cb and meta-backend's update_cursor_foreach_cb skip it, and
+meta_seat_native_maybe_ensure_cursor_renderer refuses it a renderer, which also keeps the 0001 hand-over rules
+away from it. Pointer and touch sprites are untouched. The new `clutter_sprite_is_parked` is exported from
+libmutter-clutter (libmutter calls it), and Ubuntu's rules set `DPKG_GENSYMBOLS_CHECK_LEVEL=4`, so a new symbol
+is a hard build error. Before building +pen3 add ` clutter_sprite_is_parked@Base 50.1-0ubuntu2.5+pen3` to
+`debian/libmutter-18-0.symbols`, in alphabetical place in the `libmutter-clutter-18.so.0` section (after
+`clutter_sprite_invalidate_cursor`). The first +pen3 build on 2026-11-07 learned this the long way: it failed in
+dh_makeshlibs and the generated `debian/libmutter-18-0/DEBIAN/symbols` was copied over the file, which also re-tags
+`clutter_backend_get_global_cursor_type` (Ubuntu lists it with a future version). The patch's ordering relies on
+Ubuntu's synchronous PROXIMITY_OUT processing (see the commit message); under stock 50.1 routing an eraser flip
+could leave the sprite parked until its first motion.
+
+Test: hover the pen, lift it away, short-press the power key (lock + suspend), wake: no pen cursor. Then the same
+with the pen still hovering: its cursor must still be there and follow. Then rotate the tablet with the pen away.

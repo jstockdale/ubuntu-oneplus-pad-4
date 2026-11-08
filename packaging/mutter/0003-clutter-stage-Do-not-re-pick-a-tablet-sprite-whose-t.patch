@@ -1,0 +1,208 @@
+From b6b89e87bc0f2998b341b8bade02980a90cdb325 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Sat, 7 Nov 2026 21:19:21 -0800
+Subject: [PATCH] clutter/stage: Do not re-pick a tablet sprite whose tool is
+ out of proximity
+
+A tablet tool's ClutterSprite lives as long as its device: it is created on
+the first event of the tool and destroyed only on DEVICE_REMOVED. When the
+tool leaves proximity, clutter_stage_emit_event() clears the sprite's
+current actor and clutter_sprite_invalidate_cursor() drops its cursor, and
+the native seat releases its cursor renderer, so nothing is drawn. The
+sprite however keeps the coordinates where the tool was last seen.
+
+Every path that re-picks all sprites then picks the parked sprite again at
+those coordinates: clutter_stage_update_devices_in_view() (run after a
+paint whenever the stage relayouted, so on lock screen, resume, monitor
+changes and rotation), and meta_backend_monitors_changed() ->
+update_cursors(), which asks the backend for a cursor renderer for every
+sprite. The sprite gets a current actor, a cursor and a renderer back, and
+a "ghost" pen cursor appears at the old position, staying there until the
+pen comes back and leaves again. On a touch-first tablet, where the
+pointer cursor is hidden, the ghost even takes the hardware cursor plane.
+
+Record the proximity state on the sprite: a tablet sprite is "parked" by
+clutter_stage_emit_event() on PROXIMITY_OUT, right where its focus is
+cleared, and unparked by clutter_stage_update_device_for_event() on the
+next event of its tool (PROXIMITY_IN, motion or button). While parked:
+
+ - clutter_stage_pick_and_update_sprite() returns without picking, which
+   covers clutter_stage_update_devices_in_view() and every other caller
+   that is not driven by an event of the tool itself;
+ - update_devices_in_view_foreach_cb() skips the sprite explicitly, like
+   touchpoints;
+ - meta_backend's update_cursors() skips the sprite, so it neither gets a
+   renderer created nor force-updated;
+ - meta_seat_native_maybe_ensure_cursor_renderer() returns NULL, so a
+   parked sprite is refused any renderer, in particular the native one.
+
+Pointer and touchpoint sprites are never parked. A tool that stays in
+proximity across a lock, resume or monitor change is re-picked as before.
+
+Ordering note: the sprite is parked when the PROXIMITY_OUT is emitted and
+unparked when the tool's next event is handled. Ubuntu's tree processes a
+PROXIMITY_OUT synchronously in clutter_stage_handle_event (its clear-area
+patch), so the park always precedes the unpark of a following PROXIMITY_IN.
+Under stock routing the OUT is emitted at frame time, and an OUT/IN pair in
+one dispatch (an eraser flip) would leave the sprite parked until its first
+MOTION; parking from the PROXIMITY_OUT branch of
+clutter_stage_update_device_for_event as well would close that for stock.
+---
+ clutter/clutter/clutter-sprite-private.h |  6 ++++
+ clutter/clutter/clutter-sprite.c         | 35 ++++++++++++++++++++++++
+ clutter/clutter/clutter-stage.c          | 16 +++++++++++
+ src/backends/meta-backend.c              |  4 +++
+ src/backends/native/meta-seat-native.c   |  7 +++++
+ 5 files changed, 68 insertions(+)
+
+diff --git a/clutter/clutter/clutter-sprite-private.h b/clutter/clutter/clutter-sprite-private.h
+index d0c3020..dd639b0 100644
+--- a/clutter/clutter/clutter-sprite-private.h
++++ b/clutter/clutter/clutter-sprite-private.h
+@@ -58,3 +58,9 @@ void clutter_sprite_invalidate_cursor (ClutterSprite *sprite);
+ 
+ CLUTTER_EXPORT
+ ClutterCursor * clutter_sprite_get_cursor (ClutterSprite *sprite);
++
++void clutter_sprite_set_parked (ClutterSprite *sprite,
++                                gboolean       parked);
++
++CLUTTER_EXPORT
++gboolean clutter_sprite_is_parked (ClutterSprite *sprite);
+diff --git a/clutter/clutter/clutter-sprite.c b/clutter/clutter/clutter-sprite.c
+index e45d473..562ea93 100644
+--- a/clutter/clutter/clutter-sprite.c
++++ b/clutter/clutter/clutter-sprite.c
+@@ -75,6 +75,8 @@ struct _ClutterSpritePrivate
+   GArray *event_emission_chain;
+ 
+   ClutterCursor *cursor;
++
++  gboolean parked;
+ };
+ 
+ G_DEFINE_TYPE_WITH_PRIVATE (ClutterSprite, clutter_sprite, CLUTTER_TYPE_FOCUS)
+@@ -1184,6 +1186,39 @@ clutter_sprite_get_role (ClutterSprite *sprite)
+   return priv->role;
+ }
+ 
++/**
++ * clutter_sprite_set_parked:
++ * @sprite: a #ClutterSprite
++ * @parked: whether the sprite is parked
++ *
++ * Parks a tablet tool sprite while its tool is out of proximity. A parked
++ * sprite keeps existing (it is destroyed only with its device) but must not
++ * be picked, focused or drawn until the tool comes back.
++ **/
++void
++clutter_sprite_set_parked (ClutterSprite *sprite,
++                           gboolean       parked)
++{
++  ClutterSpritePrivate *priv = clutter_sprite_get_instance_private (sprite);
++
++  priv->parked = parked;
++}
++
++/**
++ * clutter_sprite_is_parked:
++ * @sprite: a #ClutterSprite
++ *
++ * Returns: %TRUE if @sprite is a tablet tool sprite whose tool is out of
++ *   proximity, %FALSE otherwise.
++ **/
++gboolean
++clutter_sprite_is_parked (ClutterSprite *sprite)
++{
++  ClutterSpritePrivate *priv = clutter_sprite_get_instance_private (sprite);
++
++  return priv->parked;
++}
++
+ void
+ clutter_sprite_invalidate_cursor (ClutterSprite *sprite)
+ {
+diff --git a/clutter/clutter/clutter-stage.c b/clutter/clutter/clutter-stage.c
+index 5097100..a72ab31 100644
+--- a/clutter/clutter/clutter-stage.c
++++ b/clutter/clutter/clutter-stage.c
+@@ -2970,6 +2970,13 @@ clutter_stage_pick_and_update_sprite (ClutterStage             *stage,
+   ClutterActor *new_actor = NULL;
+   MtkRegion *clear_area = NULL;
+ 
++  /* A tablet tool sprite whose tool left proximity has no focus until the
++   * tool comes back; picking it would conjure its cursor up again at the
++   * position the tool was last seen.
++   */
++  if (clutter_sprite_is_parked (sprite))
++    return;
++
+   if (sprite != clutter_backend_get_pointer_sprite (backend, stage) ||
+       clutter_seat_is_unfocus_inhibited (seat))
+     {
+@@ -3432,6 +3439,7 @@ clutter_stage_emit_event (ClutterStage       *self,
+       clutter_focus_set_current_actor (focus, NULL,
+                                        clutter_event_get_source_device (event),
+                                        clutter_event_get_time (event));
++      clutter_sprite_set_parked (CLUTTER_SPRITE (focus), TRUE);
+     }
+ }
+ 
+@@ -3543,6 +3551,10 @@ clutter_stage_update_device_for_event (ClutterStage *stage,
+ 
+       sprite = clutter_backend_get_sprite (clutter_backend, stage, event);
+ 
++      /* Any event from a tablet tool means it is back in proximity */
++      if (clutter_sprite_get_role (sprite) == CLUTTER_SPRITE_ROLE_TABLET)
++        clutter_sprite_set_parked (sprite, FALSE);
++
+       clutter_stage_pick_and_update_sprite (stage,
+                                             sprite,
+                                             source_device,
+@@ -3566,6 +3578,10 @@ update_devices_in_view_foreach_cb (ClutterStage  *stage,
+   if (clutter_sprite_get_role (sprite) == CLUTTER_SPRITE_ROLE_TOUCHPOINT)
+     return TRUE;
+ 
++  /* tablet tools out of proximity are not on screen */
++  if (clutter_sprite_is_parked (sprite))
++    return TRUE;
++
+   clutter_sprite_get_coords (sprite, &coords);
+   pointer_view = clutter_stage_get_view_at (stage,
+                                             coords.x,
+diff --git a/src/backends/meta-backend.c b/src/backends/meta-backend.c
+index 4eeb6ad..e71a99d 100644
+--- a/src/backends/meta-backend.c
++++ b/src/backends/meta-backend.c
+@@ -352,6 +352,10 @@ update_cursor_foreach_cb (ClutterStage  *stage,
+   MetaBackend *backend = user_data;
+   MetaCursorRenderer *cursor_renderer;
+ 
++  /* Nothing to show for a tablet tool that is out of proximity */
++  if (clutter_sprite_is_parked (sprite))
++    return TRUE;
++
+   cursor_renderer = meta_backend_get_cursor_renderer_for_sprite (backend,
+                                                                  sprite);
+   if (cursor_renderer)
+diff --git a/src/backends/native/meta-seat-native.c b/src/backends/native/meta-seat-native.c
+index 610c995..73c2fe7 100644
+--- a/src/backends/native/meta-seat-native.c
++++ b/src/backends/native/meta-seat-native.c
+@@ -932,6 +932,13 @@ meta_seat_native_maybe_ensure_cursor_renderer (MetaSeatNative *seat_native,
+   if (clutter_sprite_get_role (sprite) == CLUTTER_SPRITE_ROLE_TOUCHPOINT)
+     return NULL;
+ 
++  /* A tablet tool out of proximity has nothing to draw; its renderer was
++   * released on PROXIMITY_OUT and it must not get one (least of all the
++   * native one) before the tool is back.
++   */
++  if (clutter_sprite_is_parked (sprite))
++    return NULL;
++
+   if (!seat_native->cursor_renderer)
+     {
+       MetaCursorRendererNative *cursor_renderer_native;
+-- 
+2.53.0
+
