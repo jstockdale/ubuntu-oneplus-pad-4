@@ -4834,3 +4834,14 @@ owner felt as about half the lag gone. The other half is the compositor: mutter 
 by the mouse pointer for the life of the session, so a pen's cursor is always composited in software — the touchpad pointer rides
 the hardware plane with no perceptible lag. A mutter patch handing the renderer to the pen while the pointer is hidden is in
 preparation.
+
+## 2026-11-07, evening — the on-screen keyboard and the missing tablet-mode switch
+
+With the Smart Keyboard docked the on-screen keyboard still rose at the login screen and in every text field touched. GNOME
+Shell shows it on its own only in mutter's touch mode, and mutter decides touch mode from a tablet-mode switch: with a
+touchscreen and no switch, touch mode is simply on. Laptops with touchscreens get their switch from firmware; this tablet
+had none. The dock driver knows exactly when a keyboard is there, so it now registers a switch device at probe, like its
+backlight LED, and reports tablet mode set until a dock's input devices exist and clear while they do (patch 0112). A
+userspace stand-in through uinput confirmed the classification first; the real module went in as a live reload on #56,
+the switch reading "keyboard docked" the moment the dock answered. Detaching the keyboard puts the shell back into touch
+mode, where the on-screen keyboard belongs.
