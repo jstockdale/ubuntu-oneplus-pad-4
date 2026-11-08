@@ -132,6 +132,7 @@ def act(what, how):
 
 
 def main():
+    global last_suspend_request
     dev = find_device(DEVICE_NAME)
     if not dev:
         log(f'no input device named {DEVICE_NAME}; exiting')
@@ -156,6 +157,7 @@ def main():
             last_suspended = s
             resumed_at = now
             pressed_at, handled = None, False
+            last_suspend_request = -1e9     # the request completed: the next press may ask again
             log('resume seen: ignoring the power key for a moment')
         if not events:
             if pressed_at is not None and not handled and now - pressed_at >= LONG_MS / 1000:
