@@ -62,9 +62,20 @@ def suspended_seconds():
 RESUME_STEP_S = 0.5
 
 
-def gdbus(bus, dest, path, method, *args):
+def gdbus(bus, dest, path, method, *args, wait=True):
+    """Call a D-Bus method. With wait=False the call is fired and forgotten:
+    gnome-session's Shutdown() returns only when its dialog closes (and
+    returns G_IO_ERROR_CANCELLED when the user dismisses it), so the daemon
+    must not sit on it."""
     cmd = ['gdbus', 'call', '--' + bus, '-d', dest, '-o', path, '-m', method, *args]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    if not wait:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True, ''
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired:
+        log(f'{method}: no answer in 15 s')
+        return False, ''
     if r.returncode:
         log(f'{method} failed: {r.stderr.strip()}')
     return r.returncode == 0, r.stdout.strip()
@@ -87,7 +98,7 @@ def act(what, how):
     elif how == 'menu':
         log(f'{what} press: power menu')
         gdbus('session', 'org.gnome.SessionManager', '/org/gnome/SessionManager',
-              'org.gnome.SessionManager.Shutdown')
+              'org.gnome.SessionManager.Shutdown', wait=False)
     else:
         log(f'{what} press: nothing')
 
