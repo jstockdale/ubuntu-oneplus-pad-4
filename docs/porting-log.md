@@ -4909,3 +4909,16 @@ proxy is already up in tablet mode), and with the four patches built in the prox
 tablet in its stand. Then the owner pulled the keyboard off and turned the tablet, the proxy went to right-up and the
 compositor set the panel's rotation. Auto-rotation works, gated by the dock exactly as the tablet-mode switch intends.
 The kernel line that exposes the unprivileged FastRPC node, and packaging the pieces, remain for #57.
+
+## 2026-11-08, morning — the misdrawn frames
+
+Once the tablet had a light sensor, GNOME turned its automatic brightness on, and every so often one frame showed
+vertical-line artifacts from some row to the bottom. Turning automatic brightness off ended it, which pointed at the
+backlight path: our driver writes each brightness step over I2C straight into the two KTZ8869 chips' current
+registers, so a step lands at an arbitrary point of the scan, and those chips also generate the panel's bias rails.
+The chips themselves showed the intended design: their PWM readback holds exactly the duty the panel's init
+sequence commands with DCS 0x51, while their own registers held the sysfs value, two brightness controls
+multiplied. Stock sets brightness through the panel, applied in the vertical blanking and ramped by the chips on
+their PWM input. Patch 0114 does the same, pins the chips at full scale and registers no second backlight device;
+since the init value was 50 % of a 12-bit scale, the full range is also brighter than before. Kernel #58 carries
+it, to fly after #57; automatic brightness stays off until then.
