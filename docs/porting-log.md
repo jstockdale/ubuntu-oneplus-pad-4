@@ -4844,4 +4844,5 @@ had none. The dock driver knows exactly when a keyboard is there, so it now regi
 backlight LED, and reports tablet mode set until a dock's input devices exist and clear while they do (patch 0112). A
 userspace stand-in through uinput confirmed the classification first; the real module went in as a live reload on #56,
 the switch reading "keyboard docked" the moment the dock answered. Detaching the keyboard puts the shell back into touch
-mode, where the on-screen keyboard belongs.
+mode, where the on-screen keyboard belongs. The owner confirmed it: with the keyboard docked the on-screen keyboard
+stays down.
