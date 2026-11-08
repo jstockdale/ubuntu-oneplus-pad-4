@@ -4896,3 +4896,16 @@ agents on one key. The daemon now reads the panel's own DPMS state and GNOME rec
 baseline suspend, the double-tap race twice, a charger-attached cycle and a suspend from the lock screen all came
 through clean. What stalled the tablet before that first press is still unknown; the next time it happens, the
 kernel's account will be on disk.
+
+## 2026-11-08, 01:50–02:01 — the sensor hub answers, and the desktop rotates
+
+With the hub's file tree, hexagonrpcd, libssc and iio-sensor-proxy built the evening before, the first attach went in
+after a clean reboot: hexagonrpcd, started by hand two and a half minutes after boot against the secure FastRPC node,
+served the sensors PD its files while the hub asked for them, and the ADSP kept the battery readout and audio alive.
+Minutes later `ssccli` read gravity from the accelerometer and a dim room from the light sensor. iio-sensor-proxy saw
+all four sensors but the accelerometer's orientation stayed undefined: two of the Fedora port's patches explained
+it (a sensor claimed during the slow discovery is never polled, and mutter 50 never claims the accelerometer when the
+proxy is already up in tablet mode), and with the four patches built in the proxy reported "normal, vertical" for the
+tablet in its stand. Then the owner pulled the keyboard off and turned the tablet, the proxy went to right-up and the
+compositor set the panel's rotation. Auto-rotation works, gated by the dock exactly as the tablet-mode switch intends.
+The kernel line that exposes the unprivileged FastRPC node, and packaging the pieces, remain for #57.
