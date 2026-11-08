@@ -4877,3 +4877,22 @@ and the PCIe wake disarmed at every boot, and the sleep targets are back. mutter
 race the review found, narrowed by a second review to the sprites that can reach the KMS thread, so a finger lift
 never waits on it. Both installed; the stress test, the power key and the stylus ghost after sleep are the next
 session's tests.
+
+## 2026-11-08, after midnight — a hard reset, and the power key made single-minded
+
+The first attach flight of the sensors rung never got off the ground: the tablet had gone sluggish just before, an
+accidental short press asked for a suspend, the owner pressed again at once to wake it, and the suspend transition
+never completed. Further presses piled requests behind it, the power menu's Power Off was refused by the inhibitor
+the pending suspend held, the package install hung without reaching dpkg, and the scripted reboot queued behind the
+same job. A hard reset and a fastboot reboot brought the same #56 back; nothing was flashed and nothing from the
+sensors work had run. The kernel's side of that boot was lost: journald syncs to disk every five minutes, and the
+user journal, which survived, is what told the story.
+
+Three things changed. The journal now flushes every ten seconds. The power-key daemon asks for one suspend at a
+time and clears that hold-off on resume. And two flaws in the daemon's first day came out in controlled runs: it
+had taken GNOME's screensaver "active" for "display off", so a short press on the lit lock screen did nothing, and
+GNOME's media-keys daemon was still suspending on the same key from the lock screen through its static binding, two
+agents on one key. The daemon now reads the panel's own DPMS state and GNOME receives no power key at all. The
+baseline suspend, the double-tap race twice, a charger-attached cycle and a suspend from the lock screen all came
+through clean. What stalled the tablet before that first press is still unknown; the next time it happens, the
+kernel's account will be on disk.
