@@ -1,0 +1,36 @@
+From 2f0b9189dcf09b402295f206680cea34e0930bbe Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Sat, 7 Nov 2026 23:09:30 -0800
+Subject: [PATCH] arm64: dts: qcom: kaanapali: allow non-secure ADSP FastRPC
+
+The ADSP's sensor hub (the combined ADSP+SLPI image on this SoC) serves
+its sensors through FastRPC. Without qcom,non-secure-domain the fastrpc
+driver exposes the ADSP only as /dev/fastrpc-adsp-secure, which an
+unprivileged file-server daemon (hexagonrpcd, user fastrpc) cannot use.
+Mark the ADSP domain non-secure, as the other platforms with a sensor hub
+behind FastRPC do, so /dev/fastrpc-adsp appears as well.
+
+Same change as the Fedora iceland port's patch 0061; flown on the
+OnePlus Pad 4 as the sensors rung's S3 (one variable: this line).
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/kaanapali.dtsi | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/kaanapali.dtsi b/arch/arm64/boot/dts/qcom/kaanapali.dtsi
+index 16454061e1b8..d6925406c9a9 100644
+--- a/arch/arm64/boot/dts/qcom/kaanapali.dtsi
++++ b/arch/arm64/boot/dts/qcom/kaanapali.dtsi
+@@ -3410,6 +3410,7 @@ fastrpc {
+ 					compatible = "qcom,kaanapali-fastrpc";
+ 					qcom,glink-channels = "fastrpcglink-apps-dsp";
+ 					label = "adsp";
++					qcom,non-secure-domain;
+ 					#address-cells = <1>;
+ 					#size-cells = <0>;
+ 
+-- 
+2.53.0
+
