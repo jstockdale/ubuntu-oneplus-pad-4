@@ -84,6 +84,23 @@ def gdbus(bus, dest, path, method, *args, wait=True):
 
 
 def screen_blanked():
+    """Is the panel off? Decided from the DRM connectors' DPMS state, not from
+    GNOME's screensaver, which reports "active" for the whole lock screen,
+    display on or off (0.2.38-0.2.42 refused to suspend from the lock screen
+    because of that). With the panel off a press only wakes the display."""
+    on = off = 0
+    for c in glob.glob('/sys/class/drm/card*-*'):
+        try:
+            if open(c + '/status').read().strip() != 'connected':
+                continue
+            if open(c + '/dpms').read().strip() == 'On':
+                on += 1
+            else:
+                off += 1
+        except OSError:
+            pass
+    if on or off:
+        return on == 0
     ok, out = gdbus('session', 'org.gnome.ScreenSaver', '/org/gnome/ScreenSaver',
                     'org.gnome.ScreenSaver.GetActive')
     return ok and 'true' in out
@@ -106,7 +123,7 @@ def act(what, how):
     global last_suspend_request
     if how == 'suspend':
         if screen_blanked():
-            log(f'{what} press on a blanked screen: GNOME wakes the display, no suspend')
+            log(f'{what} press with the panel off: GNOME wakes the display, no suspend')
             return
         # One request at a time: a suspend that is slow to take (a long filesystem
         # sync, a stuck transition) must not be followed by a pile of further

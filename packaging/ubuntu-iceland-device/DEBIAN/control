@@ -1,5 +1,5 @@
 Package: ubuntu-iceland-device
-Version: 0.2.42
+Version: 0.2.43
 Section: admin
 Priority: optional
 Architecture: arm64

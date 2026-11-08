@@ -12,5 +12,12 @@ sleep-inactive-ac-type='nothing'
 sleep-inactive-battery-type='nothing'
 power-button-action='nothing'
 
+[org/gnome/settings-daemon/plugins/media-keys]
+# 0.2.43: the power key belongs to iceland-powerkey alone. With the binding left
+# in place gsd-media-keys still suspended on the key while the lock screen was up,
+# whatever power-button-action says, so two agents acted on one key.
+power=@as []
+power-static=@as []
+
 [org/gnome/mutter]
 experimental-features=@as []
