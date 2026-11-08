@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Enabled globally by the package (0.2.38): the power key as a tablet expects
+# it, a short press suspends and a long press opens GNOME's power menu. Per
+# user session because the menu lives on the session bus.
+[Unit]
+Description=OnePlus Pad 4: power key (short press suspends, long press opens the power menu)
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionPathExists=/etc/iceland/powerkey.conf
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/iceland/powerkey.conf
+ExecStart=/usr/libexec/iceland/iceland-powerkey
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

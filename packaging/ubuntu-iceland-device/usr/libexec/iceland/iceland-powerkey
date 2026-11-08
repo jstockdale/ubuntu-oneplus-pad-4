@@ -1,0 +1,146 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""OnePlus Pad 4: the power key as a tablet expects it.
+
+A short press suspends the tablet; a press held for ICELAND_POWERKEY_LONG_MS
+(default 600 ms) opens GNOME's power menu while the key is still down. GNOME's
+own power-button-action acts on the press without timing it, so the package
+sets it to 'nothing' and this per-session daemon reads the PMIC's power key
+itself (a udev rule gives the seat's user access to that one device, which
+reports nothing but KEY_POWER). The key still reaches the compositor: on a
+blanked screen GNOME wakes the display from the press, and a short press then
+does not suspend.
+
+Two guards: a press that arrives within RESUME_GUARD_S of a resume is the one
+that woke the tablet (or its release) and is ignored; and while a charging
+session runs, the kernel refuses the suspend (svooc_pm_suspend, -EBUSY), which
+logind reports and this daemon logs.
+"""
+import glob
+import os
+import select
+import struct
+import subprocess
+import sys
+import time
+
+EV_KEY, KEY_POWER = 1, 116
+EVENT_FMT = 'llHHi'            # struct input_event on a 64-bit kernel
+EVENT_SIZE = struct.calcsize(EVENT_FMT)
+LONG_MS = int(os.environ.get('ICELAND_POWERKEY_LONG_MS', '600'))
+SHORT = os.environ.get('ICELAND_POWERKEY_SHORT', 'suspend')      # suspend | menu | nothing
+LONG = os.environ.get('ICELAND_POWERKEY_LONG', 'menu')           # menu | suspend | nothing
+RESUME_GUARD_S = 2.5
+DEVICE_NAME = os.environ.get('ICELAND_POWERKEY_DEVICE', 'pmic_pwrkey')
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def find_device(name):
+    for p in glob.glob('/sys/class/input/event*/device/name'):
+        try:
+            if open(p).read().strip() == name:
+                return '/dev/input/' + p.split('/')[4]
+        except OSError:
+            pass
+    return None
+
+
+def suspended_seconds():
+    """Time the system has spent suspended: changes exactly when a resume happened."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+def gdbus(bus, dest, path, method, *args):
+    cmd = ['gdbus', 'call', '--' + bus, '-d', dest, '-o', path, '-m', method, *args]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    if r.returncode:
+        log(f'{method} failed: {r.stderr.strip()}')
+    return r.returncode == 0, r.stdout.strip()
+
+
+def screen_blanked():
+    ok, out = gdbus('session', 'org.gnome.ScreenSaver', '/org/gnome/ScreenSaver',
+                    'org.gnome.ScreenSaver.GetActive')
+    return ok and 'true' in out
+
+
+def act(what, how):
+    if how == 'suspend':
+        if screen_blanked():
+            log(f'{what} press on a blanked screen: GNOME wakes the display, no suspend')
+            return
+        log(f'{what} press: suspend')
+        gdbus('system', 'org.freedesktop.login1', '/org/freedesktop/login1',
+              'org.freedesktop.login1.Manager.Suspend', 'true')
+    elif how == 'menu':
+        log(f'{what} press: power menu')
+        gdbus('session', 'org.gnome.SessionManager', '/org/gnome/SessionManager',
+              'org.gnome.SessionManager.Shutdown')
+    else:
+        log(f'{what} press: nothing')
+
+
+def main():
+    dev = find_device(DEVICE_NAME)
+    if not dev:
+        log(f'no input device named {DEVICE_NAME}; exiting')
+        return 1
+    fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+    log(f'watching {dev} ({DEVICE_NAME}): short={SHORT}, long={LONG} at {LONG_MS} ms')
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    last_suspended = suspended_seconds()
+    resumed_at = -1e9
+    pressed_at = None          # monotonic time of the press being timed, or None
+    handled = False            # the long action already ran for this press
+    buf = b''
+    while True:
+        timeout = None
+        if pressed_at is not None and not handled:
+            timeout = max(0, int((pressed_at + LONG_MS / 1000 - time.monotonic()) * 1000))
+        events = poller.poll(timeout)
+        now = time.monotonic()
+        s = suspended_seconds()
+        if s != last_suspended:
+            last_suspended = s
+            resumed_at = now
+            pressed_at, handled = None, False
+            log('resume seen: ignoring the power key for a moment')
+        if not events:
+            if pressed_at is not None and not handled and now - pressed_at >= LONG_MS / 1000:
+                handled = True
+                act('long', LONG)
+            continue
+        try:
+            buf += os.read(fd, EVENT_SIZE * 64)
+        except BlockingIOError:
+            continue
+        except OSError as e:
+            log(f'read failed: {e}; exiting')
+            return 1
+        while len(buf) >= EVENT_SIZE:
+            _, _, etype, code, value = struct.unpack(EVENT_FMT, buf[:EVENT_SIZE])
+            buf = buf[EVENT_SIZE:]
+            if etype != EV_KEY or code != KEY_POWER or value == 2:
+                continue
+            if now - resumed_at < RESUME_GUARD_S:
+                continue
+            if value == 1:
+                pressed_at, handled = now, False
+            elif pressed_at is not None:
+                held = now - pressed_at
+                pressed_at = None
+                if not handled:
+                    if held < LONG_MS / 1000:
+                        act('short', SHORT)
+                    else:
+                        handled = True
+                        act('long', LONG)
+                handled = False
+
+
+if __name__ == '__main__':
+    sys.exit(main())

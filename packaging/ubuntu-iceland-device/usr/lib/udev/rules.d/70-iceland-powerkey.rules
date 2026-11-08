@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# The PMIC power key reports nothing but KEY_POWER: let the seat's user read
+# it (iceland-powerkey times the press; GNOME acts on the press alone).
+ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="pmic_pwrkey", TAG+="uaccess"

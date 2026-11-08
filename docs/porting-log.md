@@ -4858,3 +4858,22 @@ mutter 50.1 already has on tablet device removal, now exposed more often, left f
 tablet in three minutes as 50.1-0ubuntu2.5+pen1, installed and held with the stock packages kept for rollback.
 The proof came from the display controller itself: sampled at 10 Hz, cursor plane 94 followed the hovering pen,
 went empty when it lifted, and took the arrow back when the touchpad moved. The owner felt no lag at all.
+
+## 2026-11-07, late evening — the first suspend, and the power key as a tablet expects it
+
+The owner asked for a short power-key press to suspend and a long one to open the power menu. GNOME acts on the
+key's press alone, and the tablet had never suspended: the kernel's default sleep state is "deep", which this SoC
+does not do, and the sleep targets had been masked since 0.2.21 for that reason. So the first suspend flight came
+first. With the Anker out, the PCIe wake interrupt disarmed and the Wi-Fi radio off, a 30-second s2idle with an RTC
+alarm went in and came out cleanly (suspend statistics 0/0 to 1/0, entry to exit 33 s); the second pass with Wi-Fi
+left up did the same and the connection re-associated within a second of waking. The only noise is a PCIe link that
+does not reach L2 on the way down and the Wi-Fi driver re-registering its debugfs on the way up.
+
+Device package 0.2.38 then ships the policy: a per-session daemon reads the PMIC power key itself (a udev rule
+grants the seat user that one device), suspends on a short press, opens GNOME's power menu when the key is held
+for 600 ms, leaves a press on a blanked screen to GNOME (which wakes the display), and ignores the press that woke
+the tablet; GNOME's own action is set to nothing, logind's fallback to suspend, the sleep state is pinned to s2idle
+and the PCIe wake disarmed at every boot, and the sleep targets are back. mutter 0002 (+pen2) closes the KMS sprite
+race the review found, narrowed by a second review to the sprites that can reach the KMS thread, so a finger lift
+never waits on it. Both installed; the stress test, the power key and the stylus ghost after sleep are the next
+session's tests.

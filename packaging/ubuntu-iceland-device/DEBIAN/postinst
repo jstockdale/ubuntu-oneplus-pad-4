@@ -39,10 +39,14 @@ case "$1" in
 			# qrtr-ns is the kernel name service's dormant twin. Masked, not
 			# removed, so the packages can stay installed.
 			systemctl mask pd-mapper.service qrtr-ns.service >/dev/null 2>&1 || true
-			# 0.2.21 (C5 guards): suspend is untested on this board and fwupd
-			# must never run here (see /etc/apt/preferences.d/90-iceland-no-fwupd);
-			# masking units that are not installed is harmless and sticks.
-			systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target >/dev/null 2>&1 || true
+			# 0.2.21 (C5 guards): fwupd must never run here (see
+			# /etc/apt/preferences.d/90-iceland-no-fwupd); masking units that
+			# are not installed is harmless and sticks. 0.2.38 (C6 F1): s2idle
+			# is flown, so sleep.target and suspend.target come back; the sleep
+			# state is pinned to s2idle by tmpfiles.d/iceland-sleep.conf, and
+			# hibernate stays masked (no swap image, untested).
+			systemctl mask hibernate.target hybrid-sleep.target >/dev/null 2>&1 || true
+			systemctl unmask sleep.target suspend.target >/dev/null 2>&1 || true
 			# 0.2.24: device-local radio addresses.
 			systemctl enable iceland-radio-ids.service iceland-bdaddr.service >/dev/null 2>&1 || true
 			systemctl mask fwupd.service fwupd.socket fwupd-refresh.timer fwupd-refresh.service >/dev/null 2>&1 || true
@@ -56,6 +60,10 @@ case "$1" in
 			# 0.2.37: the GPU power tune (autosuspend delay, clock floor) from
 			# /etc/iceland/gpu.conf; applied now too on a running system.
 			systemctl enable iceland-gpu-tune.service >/dev/null 2>&1 || true
+			# 0.2.38: the power key per session (short = suspend, long = power
+			# menu); GNOME's own action is 'nothing' in 00-iceland-power. Running
+			# sessions pick it up at their next login.
+			systemctl --global enable iceland-powerkey.service >/dev/null 2>&1 || true
 			# 0.2.28: the Stylo Pro handshake bridge; the unit's conditions
 			# keep it idle until the kernel exposes pen_uplink, and the daemon
 			# itself waits for the bonded pen. A running daemon keeps the old
@@ -81,6 +89,16 @@ case "$1" in
 					--attr-match='name=NVTCapacitive*' >/dev/null 2>&1 || true
 				udevadm trigger --action=add --subsystem-match=power_supply \
 					--sysname-match=sc8547-svooc >/dev/null 2>&1 || true
+				# 0.2.38: the uaccess tag for the power key's event node, the
+				# s2idle pin and the PCIe wake disarm, applied now as well
+				# (only on a running system: in the build chroot /sys is the
+				# host's).
+				for ev in /sys/class/input/event*; do
+					grep -qs '^pmic_pwrkey$' "$ev/device/name" && \
+						udevadm trigger --action=change "$ev" >/dev/null 2>&1 || true
+				done
+				systemd-tmpfiles --create /usr/lib/tmpfiles.d/iceland-sleep.conf >/dev/null 2>&1 || true
+				systemctl kill -s HUP systemd-logind.service >/dev/null 2>&1 || true
 			fi
 			systemctl try-restart iceland-pen.service >/dev/null 2>&1 || true
 			systemctl restart iceland-gpu-tune.service >/dev/null 2>&1 || true

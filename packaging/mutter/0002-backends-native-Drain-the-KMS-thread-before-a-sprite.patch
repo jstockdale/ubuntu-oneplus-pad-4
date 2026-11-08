@@ -1,0 +1,97 @@
+From b2ca433d93da2e8ca3a5f5b0f3179e526442dd2b Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Sat, 7 Nov 2026 19:42:23 -0800
+Subject: [PATCH] backends/native: Drain the KMS thread before a sprite's last
+ unref
+
+The native cursor renderer hands the KMS thread a raw pointer to the
+sprite it follows (KmsCursorData in meta-cursor-renderer-native.c) for
+its position queries, and replaces it by posting a task: the old data
+is freed only when that task runs on the KMS thread. When a tablet
+device is removed, meta_clutter_backend_native_destroy_sprite() asks
+the seat to drop the sprite's renderers and then drops the sprite's
+last reference, on the main thread, without waiting: a cursor update
+already running or queued on the KMS thread can query a freed sprite.
+
+Wait for the KMS thread to drain its task queue before the unref. Tasks
+are a FIFO on that thread, so one completed synchronous no-op means the
+posted replacement has run; this also covers a sprite that lost the
+renderer in a hand-over shortly before it is destroyed. Touch sprites
+are skipped: they never get a cursor renderer, and one is destroyed at
+every touch end, which must not pay a round trip to the KMS thread. For
+pointer and tablet sprites the path is device removal and teardown.
+
+The same synchronous call is already made from the main thread at
+shutdown (on_prepare_shutdown in meta-kms.c), and the KMS thread never
+waits on the main thread (meta_thread_flush_callbacks asserts the main
+thread), so the wait cannot deadlock.
+
+The race exists in 50.1 for any tablet tool whose sprite owned the
+cursor plane; with the plane following the pen for whole hover
+sessions it is hit far more often.
+---
+ .../native/meta-clutter-backend-native.c      | 31 +++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/src/backends/native/meta-clutter-backend-native.c b/src/backends/native/meta-clutter-backend-native.c
+index 468a435..88ea491 100644
+--- a/src/backends/native/meta-clutter-backend-native.c
++++ b/src/backends/native/meta-clutter-backend-native.c
+@@ -44,6 +44,7 @@
+ #include "backends/meta-cursor-xcursor.h"
+ #include "backends/meta-renderer.h"
+ #include "backends/native/meta-backend-native.h"
++#include "backends/native/meta-kms.h"
+ #include "backends/native/meta-seat-native.h"
+ #include "backends/native/meta-sprite-native.h"
+ #include "backends/native/meta-stage-native.h"
+@@ -246,16 +247,46 @@ meta_clutter_backend_native_get_pointer_sprite (ClutterBackend *clutter_backend,
+   return clutter_backend_native->pointer_sprite;
+ }
+ 
++static gpointer
++drain_kms_thread_in_impl (MetaThreadImpl  *thread_impl,
++                          gpointer         user_data,
++                          GError         **error)
++{
++  return NULL;
++}
++
+ static void
+ meta_clutter_backend_native_destroy_sprite (ClutterBackend *clutter_backend,
+                                             ClutterSprite  *sprite)
+ {
+   MetaClutterBackendNative *clutter_backend_native =
+     META_CLUTTER_BACKEND_NATIVE (clutter_backend);
++  MetaBackendNative *backend_native =
++    META_BACKEND_NATIVE (clutter_backend_native->backend);
+   ClutterSeat *seat = clutter_backend_get_default_seat (clutter_backend);
++  MetaKms *kms;
+ 
+   meta_seat_native_remove_cursor_renderer (META_SEAT_NATIVE (seat), sprite);
+ 
++  /* The native cursor renderer gives the KMS thread a raw pointer to the
++   * sprite it follows and replaces it by posting a task; until that task
++   * has run, a cursor update on the KMS thread may still query this sprite.
++   * Tasks are a FIFO on that thread: one completed synchronous no-op means
++   * the replacement is in place, so the sprite may now go away.
++   *
++   * Touch points never get a cursor renderer (see
++   * meta_seat_native_maybe_ensure_cursor_renderer) and their sprites go
++   * away at every touch end: those do not wait.
++   */
++  kms = meta_backend_native_get_kms (backend_native);
++  if (kms &&
++      clutter_sprite_get_role (sprite) != CLUTTER_SPRITE_ROLE_TOUCHPOINT)
++    {
++      meta_thread_run_impl_task_sync (META_THREAD (kms),
++                                      drain_kms_thread_in_impl,
++                                      NULL, NULL);
++    }
++
+   g_object_ref (sprite);
+   g_hash_table_remove (clutter_backend_native->touch_sprites,
+                        clutter_sprite_get_sequence (sprite));
+-- 
+2.53.0
+

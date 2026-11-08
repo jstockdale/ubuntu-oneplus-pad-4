@@ -650,6 +650,7 @@ unset (no pm_wakeup_irq); Perpetua added it for aston on 2026-11-03.
   intact to its last line, the charging policy at 2.8 s, the pen charging,
   audio up; the flight module in /run was gone, as the swap vehicle
   intends (porting log, "S0 hard-reset drill").
+- **F1 flown 2026-11-07 20:23 on flashed #56, PASS**: Anker out (99 %, discharging), Wi-Fi radio off, PCIe wake disarmed, `systemd-run rtcwake -m freeze -s 30`; suspend_stats 0/0 → 1/0, "PM: suspend entry (s2idle)" to "suspend exit" 33 s apart, the RTC alarm the wake (rtc@6100 event 1; 1-002b 13 events, gpio-keys 1, spi0.0 1, none woke it early); panel, shell and Wi-Fi back within 65 s. Noise: "qcom-pcie 1c00000.pcie: Timeout waiting for L2 entry! LTSSM: 0x11" on the way down, ath12k re-registering debugfs on the way up. **F1b (Wi-Fi left up) 20:26, PASS**: stats 1/0 → 2/0, entry to exit 33 s, wlan0 deauthenticated on the way down and re-associated within a second of "suspend exit" with no help (the self-heal in the unit never ran); the same PCIe L2 timeout (LTSSM 0x12) and ath12k debugfs noise. s2idle is qualified for a power-key suspend; 0.2.38 pins mem_sleep and disarms the PCIe wake at boot. The original F1 text follows for the record.
 - F1 baseline on flashed #45 (written for #39), nothing built: battery ≥40 %, tethered,
   host `journalctl -k -f`; on the tablet `nmcli radio wifi off`, `echo
   disabled > /sys/bus/pci/devices/0000:00:00.0/power/wakeup`, snapshot

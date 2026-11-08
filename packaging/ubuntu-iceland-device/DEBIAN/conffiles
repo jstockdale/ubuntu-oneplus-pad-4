@@ -12,3 +12,4 @@
 /etc/NetworkManager/conf.d/zz-iceland-wifi.conf
 /etc/iceland/pen.conf
 /etc/libwacom/oneplus-pad4.tablet
+/etc/iceland/powerkey.conf

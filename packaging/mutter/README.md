@@ -49,6 +49,22 @@ the touchpad untouched: plane 94 carried a cursor whose position changed on ever
 as the pen crossed widgets; it went empty the moment the pen lifted and stayed empty through a 4.5 s pause; the
 touchpad then put the arrow on the same plane. No criticals, no core dumps. The owner: "no noticeable lag".
 
-Follow-up: close the pre-existing KMS sprite race by flushing the KMS thread (a synchronous no-op impl task) in
-`meta_clutter_backend_native_destroy_sprite()` between `remove_cursor_renderer()` and the sprite's unref — a cold
-path, device removal only — then rebuild as +pen2.
+## +pen2: the pre-existing KMS sprite race
+
+`0002-backends-native-Drain-the-KMS-thread-before-a-sprite.patch` closes the one item the review confirmed. The
+native cursor renderer gives the KMS thread a raw pointer to the sprite it follows and replaces it by posting a
+task, so when a tablet device is removed `meta_clutter_backend_native_destroy_sprite()` could drop the sprite's
+last reference while a cursor update on the KMS thread still queried it. The patch waits for the KMS thread to
+drain its task queue (one synchronous no-op task; tasks are a FIFO) between the seat's renderer removal and the
+unref, which also covers a sprite that lost the renderer in a hand-over just before. Touch sprites are skipped:
+they never get a cursor renderer and one is destroyed at every finger lift, which must not pay a KMS round trip
+(a second review caught the first draft doing exactly that). For pointer and tablet sprites the path is device
+removal and teardown. The shutdown path already makes the same synchronous call from the main thread, and the
+KMS thread never waits on the main thread, so it cannot deadlock; the second review traced every caller and the
+backend's teardown order to confirm the KMS thread is alive whenever the destroy path can run.
+
+Build: `quilt import` 0002 after 0001 (same `-P ubuntu/...` form), `dch --local +pen` (gives +pen2), build and
+install as above — with `--allow-change-held-packages` on the `apt install`, since the +pen1 packages are on hold
+(without it apt silently installs nothing). Installed and held 2026-11-07 20:30. Stress test: with the pen hovering, reload the touch module (`modprobe -r nt36536_ts; modprobe
+nt36536_ts`, which removes the touchscreen and the pen for a moment) several times; gnome-shell must keep its pid,
+`coredumpctl list gnome-shell` must stay empty, and the pen cursor must return to the hardware plane.
