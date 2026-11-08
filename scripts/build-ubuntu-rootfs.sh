@@ -232,7 +232,8 @@ bash "$repo/scripts/build-device-package.sh" >/dev/null
 stage_debs=$base/out/local-debs
 rm -rf -- "$stage_debs"
 mkdir -p "$stage_debs"
-for pkg in ubuntu-iceland-device; do
+# 0.2.44: the sensor-hub stack (sensors plan S7) rides along; apt installs the set at once.
+for pkg in libssc2 libhexagonrpc0.5 hexagonrpcd iio-sensor-proxy ubuntu-iceland-device; do
 	deb=$(ls -t "$base"/out/packages/${pkg}_*.deb 2>/dev/null | head -1 || true)
 	if [ -z "$deb" ]; then
 		echo "missing local package: $pkg" >&2

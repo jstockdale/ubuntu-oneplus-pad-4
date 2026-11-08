@@ -19,7 +19,8 @@ case "$1" in
 			/etc/systemd/system/multi-user.target.wants/iceland-pen.service \
 			/etc/systemd/system/bluetooth.target.wants/iceland-bdaddr.service \
 			/etc/systemd/user/wireplumber.service.wants/iceland-speaker-default.service \
-			/etc/systemd/user/graphical-session.target.wants/iceland-powerkey.service
+			/etc/systemd/user/graphical-session.target.wants/iceland-powerkey.service \
+			/etc/systemd/system/multi-user.target.wants/iceland-sensorhub.service
 		if command -v systemctl >/dev/null 2>&1; then
 			systemctl daemon-reload >/dev/null 2>&1 || true
 		fi

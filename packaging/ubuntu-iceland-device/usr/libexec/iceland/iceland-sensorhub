@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# OnePlus Pad 4: serve the ADSP sensor hub its files (sensors plan S3/S7, device package 0.2.44).
+# hexagonrpcd attaches to the hub's sensors PD over FastRPC and answers its file requests from the tablet's own
+# tree (this unit's configs, registry with factory calibration, DSP libraries: private, assembled by
+# scripts/make-dsp-tree.sh, never shipped). It must run within the first minutes after the ADSP starts.
+# With kernel 0113 the unprivileged node /dev/fastrpc-adsp exists: run as the user fastrpc there. Before that
+# kernel only the secure node exists, which needs root: run there as root (the interim of 2026-11-08).
+set -u
+tree=/usr/share/qcom/kaanapali/OnePlus/iceland
+bin=/usr/libexec/hexagonrpc/hexagonrpcd
+[ -d "$tree/sensors/registry" ] || { echo "iceland-sensorhub: no tree at $tree (see scripts/make-dsp-tree.sh)"; exit 0; }
+for i in $(seq 1 90); do [ -e /dev/fastrpc-adsp ] || [ -e /dev/fastrpc-adsp-secure ] && break; sleep 1; done
+if [ -e /dev/fastrpc-adsp ]; then
+	echo "iceland-sensorhub: /dev/fastrpc-adsp as user fastrpc"
+	exec setpriv --reuid fastrpc --regid fastrpc --init-groups "$bin" -f /dev/fastrpc-adsp -d adsp -s -R "$tree"
+elif [ -e /dev/fastrpc-adsp-secure ]; then
+	echo "iceland-sensorhub: no non-secure node (kernel before 0113): /dev/fastrpc-adsp-secure as root"
+	exec "$bin" -f /dev/fastrpc-adsp-secure -d adsp -s -R "$tree"
+fi
+echo "iceland-sensorhub: no ADSP FastRPC node appeared"; exit 1

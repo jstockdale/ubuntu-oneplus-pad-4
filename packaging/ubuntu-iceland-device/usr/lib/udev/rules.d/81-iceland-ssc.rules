@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# OnePlus Pad 4: the accelerometer, light, proximity and compass sensors sit behind the ADSP's sensor hub (SSC).
+# iio-sensor-proxy (built with SSC support) reaches them over QRTR and takes its settings from a udev device; the
+# ADSP FastRPC node is that device, as in the Fedora iceland port, whose matrix this is. Both the secure and the
+# non-secure node are tagged: the proxy keeps the first device per sensor type, and iceland-sensorhub picks the
+# node itself. The mount matrix turns the hub's Android frame (portrait, +g up) into the panel's landscape frame.
+ACTION=="remove", GOTO="iceland_ssc_end"
+SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp*", \
+  ENV{IIO_SENSOR_PROXY_TYPE}="ssc-light ssc-compass ssc-accel ssc-proximity", \
+  ENV{ACCEL_MOUNT_MATRIX}="0, 1, 0; -1, 0, 0; 0, 0, -1", \
+  TAG+="systemd", ENV{SYSTEMD_WANTS}+="iceland-sensorhub.service iio-sensor-proxy.service"
+LABEL="iceland_ssc_end"

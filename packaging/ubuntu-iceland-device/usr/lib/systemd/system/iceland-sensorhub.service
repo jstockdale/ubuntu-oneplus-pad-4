@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Started by udev when an ADSP FastRPC node appears (81-iceland-ssc.rules) and from multi-user.target as a belt:
+# the sensor hub asks for its files only in the first minutes after the ADSP starts. Replaces Debian's
+# hexagonrpcd.service (masked by the package), whose wrapper serves a different tree and only the non-secure node.
+[Unit]
+Description=OnePlus Pad 4: serve the ADSP sensor hub its files (hexagonrpcd)
+ConditionPathIsDirectory=/usr/share/qcom/kaanapali/OnePlus/iceland/sensors/registry
+After=systemd-tmpfiles-setup.service basic.target
+Before=iio-sensor-proxy.service
+IgnoreOnIsolate=yes
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/iceland/iceland-sensorhub
+Restart=on-failure
+RestartSec=5
+# hexagonrpcd only reads; the tree is a read-only view. The privilege drop to the user fastrpc happens in the
+# wrapper once the unprivileged node exists, so the unit itself starts as root.
+NoNewPrivileges=no
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/fastrpc-adsp rw
+DeviceAllow=/dev/fastrpc-adsp-secure rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -64,6 +64,11 @@ case "$1" in
 			# menu); GNOME's own action is 'nothing' in 00-iceland-power. Running
 			# sessions pick it up at their next login.
 			systemctl --global enable iceland-powerkey.service >/dev/null 2>&1 || true
+			# 0.2.44 (sensors S7): our unit serves the sensor hub; Debian's hexagonrpcd.service
+			# (another tree, only the non-secure node) is masked, ours is enabled as a belt
+			# next to udev's SYSTEMD_WANTS. The hub's tree is installed by hand (private).
+			systemctl mask hexagonrpcd.service >/dev/null 2>&1 || true
+			systemctl enable iceland-sensorhub.service >/dev/null 2>&1 || true
 			# 0.2.28: the Stylo Pro handshake bridge; the unit's conditions
 			# keep it idle until the kernel exposes pen_uplink, and the daemon
 			# itself waits for the bonded pen. A running daemon keeps the old
@@ -98,6 +103,9 @@ case "$1" in
 						udevadm trigger --action=change "$ev" >/dev/null 2>&1 || true
 				done
 				systemd-tmpfiles --create /usr/lib/tmpfiles.d/iceland-sleep.conf >/dev/null 2>&1 || true
+				# 0.2.44: the hub tree's group/modes, and the udev settings on the ADSP FastRPC nodes
+				systemd-tmpfiles --create /usr/lib/tmpfiles.d/iceland-dsp-tree.conf >/dev/null 2>&1 || true
+				udevadm trigger --action=change --subsystem-match=misc --sysname-match='fastrpc-adsp*' >/dev/null 2>&1 || true
 				systemctl kill -s HUP systemd-logind.service >/dev/null 2>&1 || true
 				# 0.2.41: journald flushes every 10 s (10-iceland-sync.conf)
 				systemctl restart systemd-journald.service >/dev/null 2>&1 || true
