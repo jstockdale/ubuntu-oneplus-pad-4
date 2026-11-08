@@ -68,3 +68,9 @@ install as above — with `--allow-change-held-packages` on the `apt install`, s
 (without it apt silently installs nothing). Installed and held 2026-11-07 20:30. Stress test: with the pen hovering, reload the touch module (`modprobe -r nt36536_ts; modprobe
 nt36536_ts`, which removes the touchscreen and the pen for a moment) several times; gnome-shell must keep its pid,
 `coredumpctl list gnome-shell` must stay empty, and the pen cursor must return to the hardware plane.
+
+Stress test PASS 2026-11-07 20:47: five reloads with the pen hovering; shell pid unchanged, no core dump, no
+critical; each cycle the plane emptied for a sample or two, then the recreated tablet sprite claimed the vacant
+renderer ("Handing over ... (role -1) to sprite ... (role 1)", then "Realizing HW cursor") within two seconds.
+Benign noise: logind "DeviceNotTaken" for the vanished touchscreen node, and one libinput pressure-offset note
+at a re-probe.

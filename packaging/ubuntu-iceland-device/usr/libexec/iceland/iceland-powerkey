@@ -49,8 +49,17 @@ def find_device(name):
 
 
 def suspended_seconds():
-    """Time the system has spent suspended: changes exactly when a resume happened."""
-    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+    """Time the system has spent suspended: it moves only across a suspend.
+
+    The two clocks are read one after the other, so the difference jitters
+    by microseconds; callers compare it with RESUME_STEP_S, not for equality
+    (0.2.38 compared exactly and took every key press for a resume).
+    """
+    return (time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+            - time.clock_gettime_ns(time.CLOCK_MONOTONIC)) / 1e9
+
+
+RESUME_STEP_S = 0.5
 
 
 def gdbus(bus, dest, path, method, *args):
@@ -104,7 +113,7 @@ def main():
         events = poller.poll(timeout)
         now = time.monotonic()
         s = suspended_seconds()
-        if s != last_suspended:
+        if abs(s - last_suspended) > RESUME_STEP_S:
             last_suspended = s
             resumed_at = now
             pressed_at, handled = None, False
