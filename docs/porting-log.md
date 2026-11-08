@@ -4812,3 +4812,25 @@ Kernel #52 then went on in daylight by the usual steps: a RAM boot and its censu
 partition hash and boot_a untouched, the three charging modules installed over the backed-up #50 tree, and a normal reboot.
 The shipped SuperVOOC module now carries the PD PPS back-end, still opt-in through the protocols mask, and registers no
 thermal zone for the pumps' dies. A reset no longer removes the charging code from the tablet.
+
+## 2026-11-07, afternoon and evening — the pen's 144 Hz question answered, double tap to wake built and flashed, the cursor's lag found
+
+The 144 Hz mode ran the display cleanly but left the pen dead: the touch controller in this display IC scans the pen only in
+the long-blanking timings. A sweep with the pen hovering made it plain — about 200 reports a second at 120, 60 and 30 Hz, none
+at 90 or 144 — and the research into the stock stack found no refresh-rate command anywhere, a pen protocol built around 120 Hz,
+and stock logs in which the pen never ran at 144. The owner's decision: no refresh rate the pen does not work at is offered, and
+none is switched behind the user's back; the two 144 Hz patches are kept aside.
+
+Double tap to wake needed two changes. The panel driver cut the display IC's power on every blank, which also powered off the
+touch controller; it now keeps the supplies on and the reset line alone while unprepared (a module parameter). The touch driver
+had set up but never sent its deep-sleep command; it now puts the controller into the firmware's black-screen gesture mode on the
+blank, keeps its interrupt as a wake source, and reports a double tap as a wake key on a key device of its own. Kernel #56 carries
+both; on its RAM boot the idle blank armed the mode and a double tap woke the display through GNOME's own idle path. #56 was
+flashed to boot_b with the three changed modules installed; #52 and #53 remain the fallbacks.
+
+The pen cursor's lag has two parts. The GPU runtime-suspends 66 ms after each job and idles at its lowest clock, so each cursor
+move after a pause pays a wake and a ramp; device package 0.2.37 sets a one-second autosuspend delay and a 342 MHz floor, which the
+owner felt as about half the lag gone. The other half is the compositor: mutter has one hardware-cursor renderer per seat, owned
+by the mouse pointer for the life of the session, so a pen's cursor is always composited in software — the touchpad pointer rides
+the hardware plane with no perceptible lag. A mutter patch handing the renderer to the pen while the pointer is hidden is in
+preparation.
