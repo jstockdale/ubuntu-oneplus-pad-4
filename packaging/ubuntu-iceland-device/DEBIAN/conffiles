@@ -13,3 +13,4 @@
 /etc/iceland/pen.conf
 /etc/libwacom/oneplus-pad4.tablet
 /etc/iceland/powerkey.conf
+/etc/systemd/journald.conf.d/10-iceland-sync.conf

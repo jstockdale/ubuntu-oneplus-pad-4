@@ -31,6 +31,8 @@ LONG_MS = int(os.environ.get('ICELAND_POWERKEY_LONG_MS', '600'))
 SHORT = os.environ.get('ICELAND_POWERKEY_SHORT', 'suspend')      # suspend | menu | nothing
 LONG = os.environ.get('ICELAND_POWERKEY_LONG', 'menu')           # menu | suspend | nothing
 RESUME_GUARD_S = 2.5
+SUSPEND_HOLDOFF_S = float(os.environ.get('ICELAND_POWERKEY_SUSPEND_HOLDOFF_S', '15'))
+SUSPEND_ON_CHARGER = os.environ.get('ICELAND_POWERKEY_SUSPEND_ON_CHARGER', 'yes') != 'no'
 DEVICE_NAME = os.environ.get('ICELAND_POWERKEY_DEVICE', 'pmic_pwrkey')
 
 
@@ -87,14 +89,40 @@ def screen_blanked():
     return ok and 'true' in out
 
 
+def charger_online():
+    for p in glob.glob('/sys/class/power_supply/*/online'):
+        try:
+            if open(p).read().strip() == '1':
+                return True
+        except OSError:
+            pass
+    return False
+
+
+last_suspend_request = -1e9
+
+
 def act(what, how):
+    global last_suspend_request
     if how == 'suspend':
         if screen_blanked():
             log(f'{what} press on a blanked screen: GNOME wakes the display, no suspend')
             return
+        # One request at a time: a suspend that is slow to take (a long filesystem
+        # sync, a stuck transition) must not be followed by a pile of further
+        # requests, and logind answering "already in progress" is not a new one.
+        if time.monotonic() - last_suspend_request < SUSPEND_HOLDOFF_S:
+            log(f'{what} press: a suspend was requested {time.monotonic() - last_suspend_request:.0f} s ago, waiting for it')
+            return
+        if not SUSPEND_ON_CHARGER and charger_online():
+            log(f'{what} press: charger attached and suspend on the charger is off; nothing')
+            return
         log(f'{what} press: suspend')
-        gdbus('system', 'org.freedesktop.login1', '/org/freedesktop/login1',
-              'org.freedesktop.login1.Manager.Suspend', 'true')
+        last_suspend_request = time.monotonic()
+        ok, _ = gdbus('system', 'org.freedesktop.login1', '/org/freedesktop/login1',
+                      'org.freedesktop.login1.Manager.Suspend', 'true')
+        if not ok:
+            log('suspend request not accepted; see the line above')
     elif how == 'menu':
         log(f'{what} press: power menu')
         gdbus('session', 'org.gnome.SessionManager', '/org/gnome/SessionManager',
