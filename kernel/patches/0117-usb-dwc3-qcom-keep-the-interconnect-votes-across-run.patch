@@ -1,0 +1,126 @@
+From 15a7c4ae610013c992f7cf9c0e8d6e3cd13b7292 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Mon, 9 Nov 2026 14:18:47 -0800
+Subject: [PATCH] usb: dwc3: qcom: keep the interconnect votes across runtime
+ suspend
+
+On kaanapali (OnePlus Pad 4) a short visual glitch - one frame torn by
+vertical lines from some row downwards - appears every so often while
+the ADSP's sensor hub streams a sensor: with GNOME's automatic brightness
+(the light sensor) or automatic rotation on. The glitch follows the
+sensor stream, not the brightness change: it stays when the brightness
+is set through the panel's DCS path instead of the backlight chips'
+registers, and when the chips' dimming ramp is set as stock leaves it.
+
+The USB controller drops its DDR and APPS interconnect votes whenever
+it runtime-suspends, and with the sensor hub's traffic in flight the
+display path is then short of bandwidth for a frame. Keep the votes
+while the system is awake and release them only with system suspend.
+Same cure as the Fedora iceland port's kernel q90d (22 Oct 2026), which
+found the mechanism.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ drivers/usb/dwc3/dwc3-qcom.c | 36 ++++++++++++++++++++++++------------
+ 1 file changed, 24 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index 28b6106e7f59..b3145f8ca572 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -339,7 +339,7 @@ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
+ 		dwc3_qcom_enable_port_interrupts(&qcom->ports[i]);
+ }
+ 
+-static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
++static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup, bool runtime)
+ {
+ 	u32 val;
+ 	int i, ret;
+@@ -354,9 +354,19 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
+ 	}
+ 	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
+ 
+-	ret = dwc3_qcom_interconnect_disable(qcom);
+-	if (ret)
+-		dev_warn(qcom->dev, "failed to disable interconnect: %d\n", ret);
++	/*
++	 * Keep the interconnect votes while the system is awake. On kaanapali
++	 * (OnePlus Pad 4) dropping them at runtime suspend while the ADSP's
++	 * sensor hub streams leaves the display path short of bandwidth, and
++	 * frames tear from a row downwards - seen with GNOME's automatic
++	 * brightness (the light sensor streaming) and with automatic rotation.
++	 * The votes go only with system suspend.
++	 */
++	if (!runtime) {
++		ret = dwc3_qcom_interconnect_disable(qcom);
++		if (ret)
++			dev_warn(qcom->dev, "failed to disable interconnect: %d\n", ret);
++	}
+ 
+ 	/*
+ 	 * The role is stable during suspend as role switching is done from a
+@@ -373,7 +383,7 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
+ 	return 0;
+ }
+ 
+-static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
++static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup, bool runtime)
+ {
+ 	int ret;
+ 	int i;
+@@ -388,9 +398,11 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	ret = dwc3_qcom_interconnect_enable(qcom);
+-	if (ret)
+-		dev_warn(qcom->dev, "failed to enable interconnect: %d\n", ret);
++	if (!runtime) {
++		ret = dwc3_qcom_interconnect_enable(qcom);
++		if (ret)
++			dev_warn(qcom->dev, "failed to enable interconnect: %d\n", ret);
++	}
+ 
+ 	/* Clear existing events from PHY related to L2 in/out */
+ 	for (i = 0; i < qcom->num_ports; i++) {
+@@ -793,7 +805,7 @@ static int dwc3_qcom_pm_suspend(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = dwc3_qcom_suspend(qcom, wakeup);
++	ret = dwc3_qcom_suspend(qcom, wakeup, false);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -809,7 +821,7 @@ static int dwc3_qcom_pm_resume(struct device *dev)
+ 	bool wakeup = device_may_wakeup(dev);
+ 	int ret;
+ 
+-	ret = dwc3_qcom_resume(qcom, wakeup);
++	ret = dwc3_qcom_resume(qcom, wakeup, false);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -846,7 +858,7 @@ static int dwc3_qcom_runtime_suspend(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	return dwc3_qcom_suspend(qcom, true);
++	return dwc3_qcom_suspend(qcom, true, true);
+ }
+ 
+ static int dwc3_qcom_runtime_resume(struct device *dev)
+@@ -855,7 +867,7 @@ static int dwc3_qcom_runtime_resume(struct device *dev)
+ 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
+ 	int ret;
+ 
+-	ret = dwc3_qcom_resume(qcom, true);
++	ret = dwc3_qcom_resume(qcom, true, true);
+ 	if (ret)
+ 		return ret;
+ 
+-- 
+2.53.0
+
