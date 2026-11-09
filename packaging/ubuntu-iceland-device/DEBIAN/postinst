@@ -105,6 +105,8 @@ case "$1" in
 				systemd-tmpfiles --create /usr/lib/tmpfiles.d/iceland-sleep.conf >/dev/null 2>&1 || true
 				# 0.2.44: the hub tree's group/modes, and the udev settings on the ADSP FastRPC nodes
 				systemd-tmpfiles --create /usr/lib/tmpfiles.d/iceland-dsp-tree.conf >/dev/null 2>&1 || true
+				# 0.2.45 (Q32 F1): the retention idle state off, now and at every boot
+				systemd-tmpfiles --create /usr/lib/tmpfiles.d/iceland-idle.conf >/dev/null 2>&1 || true
 				udevadm trigger --action=change --subsystem-match=misc --sysname-match='fastrpc-adsp*' >/dev/null 2>&1 || true
 				systemctl kill -s HUP systemd-logind.service >/dev/null 2>&1 || true
 				# 0.2.41: journald flushes every 10 s (10-iceland-sync.conf)
