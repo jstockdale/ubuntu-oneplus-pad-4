@@ -4922,3 +4922,16 @@ multiplied. Stock sets brightness through the panel, applied in the vertical bla
 their PWM input. Patch 0114 does the same, pins the chips at full scale and registers no second backlight device;
 since the init value was 50 % of a 12-bit scale, the full range is also brighter than before. Kernel #58 carries
 it, to fly after #57; automatic brightness stays off until then.
+
+## 2026-11-09 — the silent resets, researched
+
+Two more resets without a word in the kernel log, both on boots where the reboot had quietly restored the CPU
+retention idle state, sent the question to a research pass of its own: docs/q32-power-resets.md. It reads the PMIC's
+event ring and the bootloader's log for every event (the SoC lets go of PS_HOLD with the reset type left at WARM; the
+warm pass dies at the AOP load and the bootloader hard-resets; DDR is cold-initialised twice, which is why ramoops
+never has anything), excludes a kernel reboot, a panic, a PMIC fault and the key, and ranks what remains. The top
+hypothesis is a CPU that enters retention, or the cluster and system power-down retention unlocks, and never comes
+back, the SoC running on half-alive for half a minute until a firmware watchdog drops the line; the Lenovo tablet port
+on the same SoC caught exactly that in a memory dump. First step taken today: the retention state is now disabled at
+every boot by the device package, and the journal keeps a gigabyte so an event boot survives. Then instrumentation
+that streams to the host, a calibration watchdog bite, and a ladder of 48-hour steps.
