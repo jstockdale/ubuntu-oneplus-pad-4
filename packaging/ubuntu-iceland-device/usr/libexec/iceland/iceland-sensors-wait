@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# ExecStartPre of iio-sensor-proxy.service (device package 0.2.46): on the OnePlus Pad 4 the sensors live behind the
+# ADSP sensor hub, which answers only once hexagonrpcd (iceland-sensorhub.service) has attached and served its files,
+# a few seconds after the unit starts. udev starts both from the FastRPC node; without this wait the proxy came up
+# first, found "no sensors" and exited for good (kernel #57 RAM boot, 2026-11-09). Waits up to 30 s for hexagonrpcd,
+# then 3 s more; never blocks the proxy when the hub stack is absent.
+n=0
+while [ $n -lt 30 ]; do
+	if pgrep -x hexagonrpcd >/dev/null 2>&1; then sleep 3; exit 0; fi
+	sleep 1; n=$((n+1))
+done
+exit 0
