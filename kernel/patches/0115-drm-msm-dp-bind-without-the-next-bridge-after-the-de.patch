@@ -1,0 +1,63 @@
+From 740ee59caed53bcf145040bd48a426f8409aafc1 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Mon, 9 Nov 2026 15:55:54 -0800
+Subject: [PATCH 1/2] drm/msm/dp: bind without the next bridge after the
+ deferred probe timeout
+
+A DisplayPort controller is a component of the msm display device, so
+while its probe defers on the next bridge nothing binds: no CRTC, no
+connector, and no DSI panel either. Where DisplayPort runs over USB-C
+the next bridge is the combo PHY's aux bridge, which waits on the
+pmic_glink altmode HPD bridge, which waits on the Type-C mode switch.
+One failed probe anywhere in that chain leaves the built-in panel dark
+for the whole boot.
+
+On the OnePlus Pad 4 this happened once: the WCD9395 USB-SS switch
+timed out on its I2C bus at probe and gave up, pmic_glink_altmode then
+deferred for good on its mode switch, the DisplayPort controller on
+its next bridge, and the tablet came up with no DRM device at all.
+
+Treat the DisplayPort next bridge like other dependencies that may
+never arrive: wait for it until the deferred probe timeout, then bind
+without it and say so. A healthy chain is found long before the
+timeout and nothing changes; a broken one costs DisplayPort, not every
+display. eDP keeps requiring its bridge.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/msm/dp/dp_display.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index 404c81b0982c..eca43c522fb3 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -1131,13 +1131,23 @@ static int msm_dp_display_probe_tail(struct device *dev)
+ 	 *
+ 	 * For DisplayPort interfaces external bridges are optional, so
+ 	 * silently ignore an error if one is not present (-ENODEV).
++	 *
++	 * A DisplayPort controller is also a component of the whole display
++	 * device: while it waits for a bridge that is described but never
++	 * registers (a USB-C mode switch that failed to probe, say), no
++	 * output binds, not even a panel on another interface. Wait for it
++	 * until the deferred probe timeout, then bind without it.
+ 	 */
+ 	dp->next_bridge = devm_drm_of_get_bridge(&dp->pdev->dev, dp->pdev->dev.of_node, 1, 0);
+ 	if (IS_ERR(dp->next_bridge)) {
+ 		ret = PTR_ERR(dp->next_bridge);
+ 		dp->next_bridge = NULL;
+-		if (dp->is_edp || ret != -ENODEV)
++		if (!dp->is_edp && ret == -EPROBE_DEFER)
++			ret = driver_deferred_probe_check_state(dev);
++		if (dp->is_edp || (ret != -ENODEV && ret != -ETIMEDOUT))
+ 			return ret;
++		if (ret == -ETIMEDOUT)
++			dev_warn(dev, "no next bridge, DisplayPort output disabled\n");
+ 	}
+ 
+ 	ret = component_add(dev, &msm_dp_display_comp_ops);
+-- 
+2.53.0
+
