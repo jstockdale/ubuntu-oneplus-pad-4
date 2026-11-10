@@ -5028,3 +5028,24 @@ ubuntu-x1e-settings, -nogrub, with libcamera's PipeWire plugin and protection-do
 (pd-mapper masked by our postinst, no grub, our boot image carries its own initramfs) but useless; removed and pinned
 off at 20:57 (device package 0.2.48 carries the pin and 0.2.47's PCIe wake udev rule). The power key's three refused
 presses at 20:51 were logind's "BlockedByInhibit": the updater's sleep inhibitor; the fourth press suspended cleanly.
+
+## 2026-11-09, 21:56–22:17 — kernel #66 flown and flashed: the glitch is gone
+
+#66 (= #65 + 0124, the kaanapali DPU catalog's `min_dram_ib` 2500000) RAM-booted at 21:56: the floor now comes from the
+kernel in the normal performance mode (display row 5275238/2500000 on the bus, `core_clk_rate` 650 MHz, `ddr_stats`
+zero time at 547 MHz with the screen on), MX held, no underrun, the SMMU faults only the boot's 536. The owner's test with
+automatic brightness on: "No glitches so far this boot" — "I think we finally got it". A lock produced no teardown underrun
+(0121). The owner flashed boot_b at 22:14 (`flash-66.sh`, the #56 procedure: boot_b only, no slot switch; boot_b hash =
+image, boot_a untouched), #66's one changed module went in, device package 0.2.48 followed (the PCIe wake disarm as a udev
+rule — read `disabled` at the 22:16 boot with no hand write, the race of the tmpfiles write is closed — and the X1E laptop
+packages pinned off), and the lock-in boot passed with zero failed units and every subsystem up. The #66 build itself had
+died at the vmlinux link on the tmpfs quota of /tmp (another project's session holds 5 GB there); `kernel-66/finish-66.sh`
+relinked with TMPDIR on disk and rebuilt the artifact layout the bundle checks.
+
+Left open and written into the plan: whether the display's DDR vote drops with the screen (3 s after a blank it was still
+on the bus — a power question for a longer blank), the mechanism behind the DDR-switch corruption (the DSC research's two
+candidates and its CRC protocol), the separate upstream DSC 1.2 rate-control bug, and the power cost of DDR at 1353 MHz
+with the screen on (to measure unplugged). The owner's next asks: the flashlight and the cameras (Fedora has both: the
+SC1320CS/SC820CS sensor driver, the camera DT, libcamera; the rear flash LEDs as a torch), and the speakers' DSP engine
+(the SpeakerBoost ladder of audio-plan.md §7; a preparation pass is turning it into compiled candidate patches and a
+first-flight protocol under build/audio-work/sb-impl/).
