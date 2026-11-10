@@ -5083,3 +5083,90 @@ Kernel #67 (#66 + 0125) is building from 01:18 in private dirs under build/camer
 repo's committed scripts/ and kernel/ plus the patch; TMPDIR on disk). The stale 11-06 build set (`*-test`, 7.5 GB)
 was not removed: the auto-mode classifier refused the deletion. 9.5 GB free at the start. The tablet's taint 512 at
 this boot is #66's baseline (the display-clock clk_core_disable/unprepare WARNs at 0.61 s).
+
+## 2026-11-10, 01:05–01:34 — SpeakerBoost session 1: SB-P and SB2a flown, both PASS
+
+The reviewers' fixes went into the runbooks first (build/audio-work/sb-impl/FLIGHTS.md §16, PLAN.md §3.2/§4; device-local,
+never committed). Gate G-P1 now reads MultiMedia1/2/5's vol_ctrl at max 2056, MultiMedia6 at 65535 routed only to
+DISPLAY_PORT_RX_0, and no other front end in the PRIMARY_TDM_RX_0 mixer. Gate G-2a reads the attach ioctl's own return
+value under strace, because the daemon's start line prints before the ioctl. The H2 host build stayed out of the
+session; its block now names fresh KERNEL_WORKTREE/KERNEL_BUILD_DIR/KERNEL_OUT_DIR/BUNDLE_OUT_DIR, the boot-66 INITRAMFS
+and TMPDIR on disk. Staging found three more:
+- amixer 1.2.15.2 asserts on `cget numid=N` (control.c:427), so controls are read by name;
+- the runbook's `tar xzf … -C /` of the empty audio-PD tree carried `usr/` and `usr/share/` entries at 0775 and would
+  have re-moded both as root; the empty tree is now four `install -d` directories;
+- #66's DT has no `mode-bootloader`, so `systemctl reboot bootloader` cannot reach fastboot.
+
+Flight 0, the census at 01:17, matched the plan:
+- kernel #66: uname prints the kbuild counter "#65", but the build time matches #66's metadata, and the host Image
+  (0a04beb5…) is #66's;
+- device package 0.2.48; topology d8f4b5f3 (8192); UCM files ee7a7fba…/9ce16826…; ADSP image stock;
+- `/dev/fastrpc-adsp` the only ADSP node; sensor hub and iio-sensor-proxy active; battery 88 % and charging;
+- strace installed.
+
+Flight 1 (SB-P, the −12 dB cap back) at 01:18–01:24, PASS:
+- **Install.** Topology f9bfb173 went into /lib/firmware, and both UCM files were dpkg-diverted to `*.sb-8192`, one
+  line changed in each (HiFi.conf:37, OnePlus-Pad4.conf:23, 8192 → 2056).
+- **The A5 wipe is simpler than the runbook assumed.** alsa-restore.service never runs on this tablet: its condition
+  `ConditionPathExistsGlob=/dev/snd/control*` is unmet at 07:55:33 because the card registers about 9 s into the boot.
+  So nothing stores asound.state at shutdown (the file was stale since 11-02), and only udev's 90-alsa-restore restores
+  it at card add. Deleting the file is the whole wipe.
+- **Boot.** A storage boot of boot_b, the owner's choice (the same image as bc8f58ef).
+- **G-P1.** No asound.state. MultiMedia1/2/5 at max 2056 and MultiMedia6 at 65535, the latter only in the
+  DISPLAY_PORT_RX_0 mixer. PRIMARY_TDM_RX_0's inputs are exactly MM1/MM2/MM5, and MM1 reads 2056 from the UCM pin.
+  MM2 and MM5 read 8192, above their max: every volume widget starts at unity, and 0021 applies `min(gain, max)` at
+  POST_PMU, so 2056 is the most that reaches the DSP. The runbook's "value ≤ 2056" sub-check was wrong for widgets that
+  have never powered. The boot's only stop-pattern lines (the PDR indication at 2.9 s, `CMD timeout for [1001021]` at
+  8.16 s) are identical on the 8192 boot before it (known, :1191, :2486).
+- **G-P2.** T1 at 01:20:36: all six amps at MANSTATE 9 with MANSCONF set inside the tone, valid TEMPS 27–36 °C, stopcheck
+  clean. The owner heard every tone, clean, with the chassis cool. The 1 s left-only and right-only tones at −30 dBFS
+  were too quiet to place by ear; the owner's own GNOME Test Speakers check placed left and right correctly. The owner
+  raised the chain sink from 0.77 to 1.00, the level §3.4's bound assumes, and the replay of both, left and right
+  (01:23:33–45) gave 234 amp samples at MANSTATE 9 with MANSCONF set, at most 37 °C.
+- **A1 baselines.** The two idle snapshots are identical; the volatile set while playing is 0x15–0x18 and 0xd0. A play
+  snapshot must wait until all six read MANSTATE 9: 0.3 s into a tone from a suspended sink is too early. 7-0037 is read
+  last, lands in the post-tone tail (0x12 = 0x4709, TEMPS not valid), and read 9/27 °C inside the tone itself.
+
+Flight 2 (SB2a, the audio-PD attach with no heap DT) ran on the same boot, 01:26:55–01:32:40, PASS:
+- **Setup.** The reviewed daemon (2b04a673…, hexagonrpcd 0003–0008) ran on arm64 for the first time, side-installed at
+  /usr/local/libexec/iceland-sb/ beside the untouched sensor-hub binary. It ran as a transient systemd-run unit, as user
+  fastrpc, under `strace -f -e trace=ioctl`, serving an empty tree (root:fastrpc 0750).
+- **G-2a, the attach.** `ioctl(3, FASTRPC_IOCTL_INIT_CREATE_STATIC, …) = 0`, and at 3 s and 5 min the daemon's kernel
+  stack sits in `fastrpc_internal_invoke`'s wait, the listener, not in the create. The DSP accepts the static PD
+  "audiopd" on the non-secure node with pageslen 0 (E10 yes; E11 part 1).
+- **The remote heap.** It came from the default CMA, as review-1 R5 read the code: CmaFree fell 28,656 → 25,600 kB (the
+  3 MiB). The CMA had shown 128 kB free on the 2:49-old boot before, so a long-running boot may need the heap DT or a
+  fresh boot for this attach.
+- **E2 at attach.** Two calls in five minutes and no unsupported method: `remotectl.open` (served, 0) and
+  `apps_std.fopen_with_env` (method 19) for `oemconfig.so`, answered "not found". Stock ships no `oemconfig.so` (not in
+  odm or vendor `/lib/rfsa/adsp`, nor the dsp partition's adsp/cdsp), so the refusal is likely stock's normal case [I].
+- **E12, coexistence.** Battery readable, 86 → 84 % and charging. Sensor hub and proxy active. libssc streamed light
+  (27.7 lux) and gravity (|g| ≈ 9.6 m/s²) with both daemons on the one ADSP channel, and the owner saw auto-rotation
+  work off the dock. The proxy's HasAccelerometer reads false while docked (its patch 0002), and `monitor-sensor` from
+  ssh is refused by polkit (not the active session), so neither is a flight result.
+- **Audio with the PD attached.** The GPR probe passed at the attach and at 5 min. T1 with the PD attached played
+  normally: 52 samples at MANSTATE 9, at most 38 °C. stopcheck was clean throughout.
+- **End (review-1 R6).** A direct reboot at 01:32:40, no stop by hand. The unit stopped in 18 ms, and the rest of the
+  journal holds no fastrpc, PDR, remoteproc, q6apm or GPR line. A wcd9390 parity error and a SoundWire bus clash
+  followed 30 ms later, during the session teardown. That clash line (6ad0000) appears on the boots where 0.2.29's guard
+  restarts WirePlumber (boots −4, −2, the SB-P boot at 17 s and again at 266 s while the owner was in the Sound panel)
+  and on none of the others, so it predates SB and is not attributed to the release. The next boot (#66, storage) came
+  up clean.
+
+The owner's end state: SB-P stays, the 2056 cap with both diversions; the device package still ships 8192, so this is
+local to the tablet, and Flights 4/5 need it. The SB binary and the empty tree stay inert: no unit, nothing at boot.
+Evidence is device-local under build/audio-work/sb-impl/evidence/2026-11-10/.
+
+Found in passing:
+- /usr and /usr/share on the tablet are owned ubuntu:ubuntu 0775 (pre-existing);
+- the kit's `since`/`stopcheck` match a mark label as a substring, so `sb2a` resets at `sb2a-tone`.
+
+Next:
+1. **H2, the host build**, with PLAN.md §3.2's corrected block. Settle the patch numbers first: the camera session
+   claims 0125 and kernel #67, so the SB plumbing 0125–0130 is renumbered after it. Free about 7.5 GB, and add H4 (0127's
+   `dev_info` on a successful registration, which review-2 R2b makes mandatory for SB3) and the heap DT patch as a real
+   BSD-3-Clause file (review-2 R7).
+2. **Session 2:**
+   - Flight 3, SB2b: the reusable 12 MiB heap with VMIDs; decide review-2 R6's recovery-disable first;
+   - Flight 4, SB1-K: the whole qdsp6 module set with the plain topology;
+   - Flight 5, SB3: AMDB registration through the tx topology.

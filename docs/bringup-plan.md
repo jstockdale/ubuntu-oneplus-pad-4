@@ -227,6 +227,13 @@ the S1 host day. Order of record: P → CHECKPOINT → Q → S → SB → C6 →
   protection evidence (enable 1 vs 0 on the V/I capture) → SB7 A/B against the
   PipeWire chain, the 8192 raise as the last change, 24 h soak, ship as the
   default.
+- Status 2026-11-10 (session 1): SB-P (the 2056 cap back, rootfs-local divert)
+  and SB2a (hexagonrpcd -S audiopd on /dev/fastrpc-adsp, no heap DT) both
+  PASS: the static PD attaches (ioctl 0), the ADSP, battery and sensor hub
+  unaffected, no restart (porting-log "SpeakerBoost session 1"). Next: the H2
+  host build (the series + the SB plumbing renumbered after the camera
+  track's 0125/#67 + the heap DT patch, fresh build paths per
+  sb-impl/PLAN.md §3.2), then session 2: SB2b → SB1-K → SB3.
 - Rails: A1–A6 verbatim plus A7 (the engine is never instantiated without its
   calibration, enable, Re25 and a started, verified IV path); cap 2056 until
   SB7; nothing above −20 dBFS or longer than 10 s before SB6; one ADSP restart
