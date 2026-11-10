@@ -1,0 +1,116 @@
+From d1e1936546bf3da1c5addf80b7f19804d49973c0 Mon Sep 17 00:00:00 2001
+From: mzak <mzak.amin@gmail.com>
+Date: Mon, 9 Nov 2026 18:35:02 -0800
+Subject: [PATCH] drm/msm/dpu: program the DSC blocks once per enable when
+ asked
+
+dpu_encoder_prepare_for_kickoff() calls dpu_encoder_prep_dsc() on every
+commit: both DSC blocks get their configuration, thresholds and pingpong
+binding written again and the CTL DSC flush bit set, although the
+configuration only changes with a mode set.
+
+On the OnePlus Pad 4 (Kaanapali, dual-DSI video mode panel with DSC) the
+display stalls of the field logs are always two 50 ms commit-done
+timeouts with exactly that bit pending ("vblank timeout: 400000", i.e.
+CTL_FLUSH bit 22) while the timing engine keeps running. Upstream fixed
+the same pattern for merge_3d, where a needless flush bit gave vblank
+timeouts.
+
+Add the module parameter msm.dpu_dsc_once (bool, 0644): when set, the
+DSC blocks are programmed only on the first kickoff after an enable, a
+mode set or a hardware reset. The parameter is read at every kickoff, so
+both behaviours can be compared at run time on one kernel.
+
+[ Ported to the Ubuntu iceland port from the Fedora iceland port's kernel
+  queue (mzakamin-hub/iceland-linux, 0002-iceland/0347, q89-era; the
+  iceland defaults of q90p make it on). Default ON here: on this tablet a
+  DSC rewrite landing while the timing engine scans out shows as a frame
+  of garbage from a row down while the sensor hub streams (the light
+  sensor for automatic brightness), kernels #56-#63, 2026-11-08/09; the
+  per-commit programming stays available with msm.dpu_dsc_once=0. The
+  parameter sits after the includes since this tree has no other encoder
+  parameters. ]
+
+Signed-off-by: mzak <mzak.amin@gmail.com>
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c | 26 ++++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 0a6be69a3e83..cba2120eb683 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -35,6 +35,23 @@
+ #include "dpu_trace.h"
+ #include "dpu_core_irq.h"
+ #include "disp/msm_disp_snapshot.h"
++#include <linux/moduleparam.h>
++
++/*
++ * dpu_encoder_prepare_for_kickoff() reprograms the DSC blocks and sets their
++ * CTL flush bit on every commit, although the configuration only changes
++ * with a mode set. On the OnePlus Pad 4 (Kaanapali, a bonded dual-DSI video
++ * mode panel with DSC) that is the flush bit left pending in 50 ms commit
++ * stalls, and a rewrite that lands while the timing engine scans out shows
++ * as a frame of garbage from a row down. With this set (the default here)
++ * the DSC blocks are programmed only on the first kickoff after an enable,
++ * a mode set or a hardware reset. Read at every kickoff; 0 restores the
++ * per-commit programming for an A/B.
++ */
++static bool dpu_dsc_once = true;
++module_param(dpu_dsc_once, bool, 0644);
++MODULE_PARM_DESC(dpu_dsc_once,
++		 "Program the DSC blocks once per enable / mode set (default: on)");
+ 
+ #define DPU_DEBUG_ENC(e, fmt, ...) DRM_DEBUG_ATOMIC("enc%d " fmt,\
+ 		(e) ? (e)->base.base.id : -1, ##__VA_ARGS__)
+@@ -215,6 +232,7 @@ struct dpu_encoder_virt {
+ 
+ 	/* DSC configuration */
+ 	struct drm_dsc_config *dsc;
++	bool dsc_programmed;
+ };
+ 
+ #define to_dpu_encoder_virt(x) container_of(x, struct dpu_encoder_virt, base)
+@@ -1173,6 +1191,7 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
+ 	}
+ 
+ 	dpu_enc = to_dpu_encoder_virt(drm_enc);
++	dpu_enc->dsc_programmed = false;
+ 	DPU_DEBUG_ENC(dpu_enc, "\n");
+ 
+ 	priv = drm_enc->dev->dev_private;
+@@ -1341,6 +1360,7 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
+ 	struct drm_display_mode *cur_mode = NULL;
+ 
+ 	dpu_enc = to_dpu_encoder_virt(drm_enc);
++	dpu_enc->dsc_programmed = false;
+ 	dpu_enc->dsc = dpu_encoder_get_dsc_config(drm_enc);
+ 
+ 	atomic_set(&dpu_enc->frame_done_timeout_cnt, 0);
+@@ -1388,6 +1408,7 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
+ 	struct drm_crtc_state *old_state = NULL;
+ 
+ 	dpu_enc = to_dpu_encoder_virt(drm_enc);
++	dpu_enc->dsc_programmed = false;
+ 	DPU_DEBUG_ENC(dpu_enc, "\n");
+ 
+ 	crtc = drm_atomic_get_old_crtc_for_encoder(state, drm_enc);
+@@ -2096,8 +2117,11 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
+ 		}
+ 	}
+ 
+-	if (dpu_enc->dsc)
++	if (dpu_enc->dsc &&
++	    (!READ_ONCE(dpu_dsc_once) || needs_hw_reset || !dpu_enc->dsc_programmed)) {
+ 		dpu_encoder_prep_dsc(dpu_enc, dpu_enc->dsc);
++		dpu_enc->dsc_programmed = true;
++	}
+ }
+ 
+ /**
+-- 
+2.53.0
+
