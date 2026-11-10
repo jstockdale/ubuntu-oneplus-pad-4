@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# systemd-shutdown hook: both rear flash dies off right before the final reboot / power-off.
+exec /usr/libexec/iceland/iceland-torch-off

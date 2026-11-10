@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# 0.2.51: the rear flashlight's backstop (iceland-torch-guard): both flash dies
+# off on a seat0 session change, on sleep and shutdown, and after torch.conf's
+# auto-off even when the desktop that lit the torch is gone.
+[Unit]
+Description=OnePlus Pad 4: rear flashlight guard (off on logout, sleep, shutdown, auto-off)
+After=systemd-logind.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/iceland/iceland-torch-guard
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

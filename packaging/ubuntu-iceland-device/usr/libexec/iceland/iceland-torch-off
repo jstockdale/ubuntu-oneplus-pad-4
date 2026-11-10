@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# Both rear flash dies off. leds-qcom-flash has no shutdown or PM handling and the PMH0101
+# flash module has no timer in torch mode, so without this a torch left on stays on through a
+# reboot or s2idle (camera-work review-1 E6/C5). Installed as a systemd-shutdown hook (runs
+# right before the final reboot/power-off, /sys still mounted) and called by the system-sleep
+# hook. Brightness 0 also ends a strobe (the driver clears the strobe and the module enable).
+for led in yellow:flash-0 white:flash-1; do
+	f=/sys/class/leds/$led/brightness
+	[ -w "$f" ] && echo 0 > "$f"
+done
+exit 0

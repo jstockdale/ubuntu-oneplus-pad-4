@@ -1,0 +1,50 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-3-Clause
+# iceland-torch [on|off|toggle|status|set <1-255>]: the rear flashlight of the OnePlus Pad 4, for the
+# desktop user. Writes go through logind's Session.SetBrightness("leds", ...) on the user's
+# graphical session (logind accepts them from the owner of the active session on the LED's seat;
+# no helper, no permission rule). Level, LED and auto-off come from /etc/iceland/torch.conf; "on"
+# and "set" also arm a user timer that turns the torch off (auto-off-minutes, or
+# high-auto-off-minutes at or above high-level).
+set -u
+conf=/etc/iceland/torch.conf
+level=128; leds="yellow:flash-0;"; autooff=10; highlevel=153; highautooff=2
+get() { sed -n "s/^$1=\\([0-9]\\+\\)\$/\\1/p" "$conf" 2>/dev/null; }
+if [ -r "$conf" ]; then
+	v=$(get level); [ -n "$v" ] && level=$v
+	v=$(sed -n 's/^leds=\(.*\)$/\1/p' "$conf"); [ -n "$v" ] && leds=$v
+	v=$(get auto-off-minutes); [ -n "$v" ] && autooff=$v
+	v=$(get high-level); [ -n "$v" ] && highlevel=$v
+	v=$(get high-auto-off-minutes); [ -n "$v" ] && highautooff=$v
+fi
+IFS=';' read -r -a names <<< "$leds"
+present=(); for n in "${names[@]}"; do [ -n "$n" ] && [ -e "/sys/class/leds/$n/brightness" ] && present+=("$n"); done
+[ ${#present[@]} -gt 0 ] || { echo "iceland-torch: no flash LED on this kernel" >&2; exit 1; }
+session=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1/user/self \
+	org.freedesktop.login1.User Display 2>/dev/null | awk '{print $3}' | tr -d '"')
+[ -n "$session" ] && [ "$session" != / ] || session=/org/freedesktop/login1/session/auto
+lit() { for n in "${present[@]}"; do [ "$(cat /sys/class/leds/$n/brightness)" -gt 0 ] && return 0; done; return 1; }
+set_all() {
+	local rc=0 n
+	for n in "${present[@]}"; do
+		busctl call org.freedesktop.login1 "$session" org.freedesktop.login1.Session \
+			SetBrightness ssu leds "$n" "$1" || rc=1
+	done
+	return $rc
+}
+disarm() { systemctl --user stop iceland-torch-autooff.timer >/dev/null 2>&1 || true; }
+arm() {
+	local m=$autooff; [ "$1" -ge "$highlevel" ] && m=$highautooff
+	[ "$m" -gt 0 ] && systemd-run --user --quiet --collect --unit=iceland-torch-autooff \
+		--on-active="${m}min" /usr/bin/iceland-torch off
+	return 0
+}
+on_at() { [ "$1" -ge 1 ] && [ "$1" -le 255 ] || { echo "iceland-torch: level 1..255" >&2; exit 2; }; disarm; set_all "$1" && arm "$1"; }
+case "${1:-toggle}" in
+	on) on_at "$level" ;;
+	set) on_at "${2:?usage: iceland-torch set <1-255>}" ;;
+	off) disarm; set_all 0 ;;
+	toggle) if lit; then "$0" off; else "$0" on; fi ;;
+	status) for n in "${present[@]}"; do echo "$n $(cat /sys/class/leds/$n/brightness)"; done ;;
+	*) echo "usage: iceland-torch [on|off|toggle|status|set <1-255>]" >&2; exit 2 ;;
+esac

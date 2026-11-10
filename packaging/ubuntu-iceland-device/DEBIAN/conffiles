@@ -14,3 +14,5 @@
 /etc/libwacom/oneplus-pad4.tablet
 /etc/iceland/powerkey.conf
 /etc/systemd/journald.conf.d/10-iceland-sync.conf
+/etc/iceland/torch.conf
+/etc/dconf/db/local.d/01-iceland-torch

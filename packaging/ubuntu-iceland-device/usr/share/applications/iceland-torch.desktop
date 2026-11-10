@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Flashlight
+Comment=Turn the rear flashlight on or off
+Exec=/usr/bin/iceland-torch toggle
+Icon=torch-enabled-symbolic
+Terminal=false
+Categories=Utility;
+Keywords=torch;flash;light;

@@ -1,0 +1,7 @@
+{
+  "uuid": "iceland-torch@ubuntu-oneplus-pad-4",
+  "name": "Flashlight (OnePlus Pad 4)",
+  "description": "Quick Settings toggle for the rear flash LEDs, written through systemd-logind (no helper, no udev permission rule). Level, dies and auto-off in /etc/iceland/torch.conf.",
+  "shell-version": ["50"],
+  "url": "https://github.com/jstockdale/ubuntu-oneplus-pad-4"
+}

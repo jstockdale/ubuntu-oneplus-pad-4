@@ -60,6 +60,13 @@ case "$1" in
 			# 0.2.37: the GPU power tune (autosuspend delay, clock floor) from
 			# /etc/iceland/gpu.conf; applied now too on a running system.
 			systemctl enable iceland-gpu-tune.service >/dev/null 2>&1 || true
+			# 0.2.51: the rear flashlight's guard: both flash dies off on a seat0
+			# session change (GNOME does not disable extensions at logout), on
+			# sleep and shutdown, and after torch.conf's auto-off as a backstop.
+			systemctl enable iceland-torch-guard.service >/dev/null 2>&1 || true
+			if [ -d /run/systemd/system ]; then
+				systemctl restart iceland-torch-guard.service >/dev/null 2>&1 || true
+			fi
 			# 0.2.38: the power key per session (short = suspend, long = power
 			# menu); GNOME's own action is 'nothing' in 00-iceland-power. Running
 			# sessions pick it up at their next login.

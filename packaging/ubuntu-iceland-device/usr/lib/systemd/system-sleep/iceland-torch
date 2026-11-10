@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# systemd-sleep hook: the torch off before any sleep (the LED driver keeps it lit across s2idle).
+[ "$1" = pre ] && /usr/libexec/iceland/iceland-torch-off
+exit 0

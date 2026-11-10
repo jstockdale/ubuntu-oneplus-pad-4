@@ -28,6 +28,10 @@ find "$build" -type f -exec chmod 0644 {} +
 # initramfs-tools SILENTLY skips a non-executable hook, which is how the
 # first initramfs shipped without rescue/mainline-init.
 find "$build"/usr/libexec -type f -exec chmod 0755 {} +
+# The same for commands and systemd's hook directories, which skip a
+# non-executable file just as silently (0.2.49: the torch's off-hooks).
+find "$build"/usr/bin "$build"/usr/lib/systemd/system-sleep \
+	"$build"/usr/lib/systemd/system-shutdown -type f -exec chmod 0755 {} + 2>/dev/null || true
 chmod 0755 "$build"/DEBIAN/postinst "$build"/DEBIAN/postrm \
 	"$build"/etc/initramfs-tools/hooks/* "$build"/etc/initramfs-tools/scripts/init-top/* 2>/dev/null || true
 

@@ -1,0 +1,104 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: BSD-3-Clause
+# iceland-torch-guard: the rear flashlight's backstop, independent of GNOME (0.2.51).
+#
+# The torch LED (leds-qcom-flash) has no timer in torch mode and no PM or
+# shutdown handling, and the Quick Settings extension's off paths die with the
+# shell: at logout GNOME does not disable extensions, so a torch left on stayed
+# on with its auto-off timer gone (F-L2, 2026-11-10). This root service turns
+# both flash dies off when
+#   - seat0's active session changes (logout, a shell crash, a user switch),
+#   - logind announces sleep or shutdown,
+#   - a die has stayed lit at one level longer than /etc/iceland/torch.conf's
+#     auto-off allows (auto-off-minutes, or high-auto-off-minutes at or above
+#     high-level), plus GRACE so the desktop's own timer normally acts first.
+# It writes sysfs directly as root and reads nothing but sysfs, torch.conf and
+# logind signals.
+import configparser
+import time
+
+from gi.repository import Gio, GLib
+
+LEDS = ('yellow:flash-0', 'white:flash-1')
+CONF = '/etc/iceland/torch.conf'
+POLL_S = 5
+GRACE_S = 30
+
+
+def brightness(name):
+    try:
+        with open(f'/sys/class/leds/{name}/brightness') as f:
+            return int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def all_off(why):
+    lit = [n for n in LEDS if brightness(n) > 0]
+    for name in LEDS:
+        try:
+            with open(f'/sys/class/leds/{name}/brightness', 'w') as f:
+                f.write('0')
+        except OSError:
+            pass
+    if lit:
+        print(f'torch off ({why}): {", ".join(lit)}', flush=True)
+
+
+def limits():
+    c = configparser.ConfigParser()
+    try:
+        c.read(CONF)
+    except configparser.Error:
+        pass
+    t = c['torch'] if c.has_section('torch') else {}
+
+    def num(key, default):
+        try:
+            return int(t.get(key, default))
+        except (TypeError, ValueError):
+            return default
+    return (num('auto-off-minutes', 10), num('high-level', 153),
+            num('high-auto-off-minutes', 2))
+
+
+class Guard:
+    def __init__(self):
+        self.level = 0       # the highest die level seen at the last poll
+        self.since = 0.0     # monotonic time of the last level change
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+        self.bus.signal_subscribe('org.freedesktop.login1', 'org.freedesktop.DBus.Properties',
+                                  'PropertiesChanged', '/org/freedesktop/login1/seat/seat0',
+                                  None, Gio.DBusSignalFlags.NONE, self.on_seat)
+        for signal in ('PrepareForSleep', 'PrepareForShutdown'):
+            self.bus.signal_subscribe('org.freedesktop.login1', 'org.freedesktop.login1.Manager',
+                                      signal, '/org/freedesktop/login1', None,
+                                      Gio.DBusSignalFlags.NONE, self.on_prepare)
+        GLib.timeout_add_seconds(POLL_S, self.poll)
+
+    def on_seat(self, conn, sender, path, iface, signal, params):
+        _, changed, invalidated = params.unpack()
+        if 'ActiveSession' in changed or 'ActiveSession' in invalidated:
+            all_off('seat0 active session changed')
+
+    def on_prepare(self, conn, sender, path, iface, signal, params):
+        if params.unpack()[0]:
+            all_off(signal)
+
+    def poll(self):
+        level = max(brightness(n) for n in LEDS)
+        now = time.monotonic()
+        if level != self.level:
+            self.level, self.since = level, now
+        elif level > 0:
+            minutes, high_level, high_minutes = limits()
+            limit = high_minutes if level >= high_level else minutes
+            if limit > 0 and now - self.since > limit * 60 + GRACE_S:
+                all_off(f'lit at {level} for {int(now - self.since)} s, limit {limit} min')
+                self.level, self.since = 0, now
+        return GLib.SOURCE_CONTINUE
+
+
+if __name__ == '__main__':
+    Guard()
+    GLib.MainLoop().run()

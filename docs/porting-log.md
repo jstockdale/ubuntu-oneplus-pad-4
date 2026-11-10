@@ -5293,3 +5293,62 @@ record.
 
 Evidence is device-local under build/audio-work/sb-impl/evidence/2026-11-10/k67-apm-hang/. Next for the audio track:
 log out and back in once on purpose, with `dmesg -w` running, to see whether the handover reproduces the hang.
+
+## 2026-11-10, 01:36–15:46 — F-L1 and F-L2: the rear flashlight works (kernel #67 flashed, device 0.2.49–0.2.51)
+
+**Build.** The host was shared with another -j8 kernel build and a qemu job (projected 2.3 h), so #67 was built natively
+on the tablet at the owner's suggestion (SpeakerBoost session's OK; the owner's go for `apt install clang lld llvm flex
+bison` — the host's own compiler, Ubuntu clang 21.1.8-6ubuntu1). The source was the host's scratch worktree
+(camera-work/k67: Perpetua b7d639cfb282 + 0001–0124 + 0125), built under /var/tmp/k67 with `LOCALVERSION=+` (no git
+metadata there, and setlocalversion only appends the plus from git) in 14.5 min. Gates (c-series/kernel-67/bundle-67.sh):
+the config equals #66's except four toolchain probes (CC_CAN_LINK=y, PAHOLE_VERSION=0, no PAHOLE_HAS_BTF_TAG /
+PAHOLE_HAS_LANG_EXCLUDE; nothing depends on them in this config, no BTF); all 946 modules byte-identical to #66's once
+`.note.gnu.build-id` is removed (modcmp-67.sh — the linker hashes the debug info, which carries the build path, into the
+note before the install strips it; the normalisation was fixed before the flight); the normalized DTB diff against #66
+is exactly the 16 lines of led-controller@ee00, no new dtc warning, and the host-built DTB is byte-identical
+(0416971446fbcc7e); the DTB sits verbatim in the Image and the bundle, #66's in neither. Bundle boot-67-3492407e.
+
+**F-L1, RAM boot 02:10 (owner present).** G1/G2: leds-qcom-flash bound to pmic@1 led-controller@ee00, yellow:flash-0 and
+white:flash-1 with max_brightness 255 and the flash class at stock's limits (max_flash_brightness 2000000,
+max_flash_timeout 1280000); census and the kernel's warning set equal to #66's (8+8 display-clock WARNs, 10 SMMU faults,
+taint 512). The warm die (yellow:flash-0, channels 1+4) lit at every step and went dark at 0: 10, 40, 100 (60 s), 200,
+300 and 500 mA (10 s, the ceiling), the driver's "allowed flash current" equal to the request each time (no derating),
+STATUS1/STATUS2 0x00, battery discharge up by 0.05/0.10/0.27/0.46 A at 100/200/300/500 mA, the warmest board thermistor
++0.8/+1.1/+1.9/+2.2 °C; the owner: "nice and bright", "not too hot". **The white die is not fitted**: with led-1 lit
+nothing shows, the battery current does not move, and the PMIC's STATUS1 reads 0x28 = the odd per-channel bits of
+exactly channels 2 and 3 (Qualcomm's downstream driver calls this register the channel open/short status; mainline
+decodes only the even, short-circuit bits, so flash_fault stayed empty); the register dump shows the driver programming
+both dies identically (ITARGET 3 per channel, CHAN_EN 0x09 vs 0x06, module enable). The owner sees one element in the
+flash window. The off-hook (a transient unit's ExecStop) turned a lit die off; a plain `systemctl reboot` with the LED lit
+and no hook left it dark through the reboot (a warm reset clears the flash module). Owner decisions: drop led-1 (patch
+written and compiled, its DTB differs from #67's by the seven led-1 properties only; it flies with the next kernel);
+the torch default at the slider's middle, 250 mA (brightness 128), auto-off 10 min (2 min at or above 300 mA), the slider
+to the 500 mA ceiling.
+
+**Flash.** The owner flashed boot_b at 02:42 (flash-67.sh: boot_b only; boot_b = 3492407e, boot_a untouched 1f11e2c6,
+0 failed units, both LED devices, the DDR floor 2500000). No module step (identical modules).
+
+**F-L2, 02:45–09:59.** logind's SetBrightness on the user's display session works from the desktop user with no polkit
+prompt; "session/auto" is refused from ssh ("no seat") and works from inside the user manager. Device package 0.2.49
+(the Quick Settings extension, /etc/iceland/torch.conf, the system-sleep and system-shutdown off-hooks, the `iceland-torch`
+command and a "Flashlight" launcher; build-device-package.sh now sets 0755 on usr/bin and the systemd hook directories,
+which skip a non-executable file silently). The owner's GNOME account had user extensions off; with the owner's OK,
+disable-user-extensions=false and the extension added to enabled-extensions. Gates: the tile turns the torch on at 250 mA
+and off, the 1-min test auto-off fired, the slider covers 10–500 mA; 0.2.50 smoothed it (one logind call in flight, the
+latest value wins, 40 ms rate, and the read-back no longer moves the slider under the finger: 117 steps in a sweep, a
+median 61 ms apart — "super smooth"); lock turns it off (02:55:15, in the same 0.2 s sample as LockedHint). **Logout
+failed**: GNOME does not disable extensions when the shell exits, so the torch stayed on (at 370 mA) and its auto-off
+timer died with the shell; turned off by hand at 02:56. 0.2.51 adds iceland-torch-guard (root, independent of GNOME):
+both dies off on a seat0 active-session change, on PrepareForSleep/PrepareForShutdown, and after torch.conf's auto-off
+(+30 s grace) as a backstop; the re-test passed (09:59:40 "torch off (seat0 active session changed)"). torch.conf back to
+the packaged 10 min (`dpkg --verify` clean). Not testable here: suspend with the torch on (the sleep hook and the
+guard's PrepareForSleep path are in place).
+
+**Audio, for the SpeakerBoost track.** Sound was lost at 09:59:53, 13 s after that logout/login: qcom-apm/qcom-prm GPR
+"CMD timeout" (opcodes 1001004/1001003/1001010/100100f), then q6apm-dai "No graph found" and ASoC −117 on MultiMedia1;
+the boot had only its usual single 1001021 timeout before. Seven hours after the last package install (02:58), with SB-P's
+topology and UCM pins on the rootfs; the owner rebooted at 15:44 and the speakers are back on #67 from boot_b.
+
+Next rungs: F-L1s (one strobe at low current, then stock's 2 A / 1.28 s, on #67); the led-1 drop and the
+flash-thermistor witness as their own DT-only RAM boots (the next free kernel numbers; #68 is SpeakerBoost H2's) before
+any long soak above 100 mA; CAM0a once G0 is redone on its bundle (P0 done: reset pads at source 0).

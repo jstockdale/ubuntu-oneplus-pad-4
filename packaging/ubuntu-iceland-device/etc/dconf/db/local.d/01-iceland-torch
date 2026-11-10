@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# The rear flashlight toggle in Quick Settings (iceland-torch@ubuntu-oneplus-pad-4). A default only:
+# a user who has set their own enabled-extensions keeps theirs and can add it with gnome-extensions.
+[org/gnome/shell]
+enabled-extensions=['iceland-torch@ubuntu-oneplus-pad-4']
