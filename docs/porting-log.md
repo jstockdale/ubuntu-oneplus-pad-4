@@ -4935,3 +4935,34 @@ back, the SoC running on half-alive for half a minute until a firmware watchdog 
 on the same SoC caught exactly that in a memory dump. First step taken today: the retention state is now disabled at
 every boot by the device package, and the journal keeps a gigabyte so an event boot survives. Then instrumentation
 that streams to the host, a calibration watchdog bite, and a ladder of 48-hour steps.
+
+## 2026-11-09, 16:38–17:05 — kernel #61 flown: the torn frame rarer, not gone; the other half of the cure found
+
+#61 (= #57 + 0114, the USB controller keeping its interconnect votes across runtime suspend) RAM-booted at
+16:37 with automatic brightness on and the host cable out: the owner saw the torn frame "fewer / less frequent
+than before", not gone. The kernel side was silent — the DPU's underrun counter (debugfs `encoder-0/status`)
+read 1 on each DSI interface since the first frame and did not move with the glitches, so the frame is not a
+memory-fetch underrun, and nothing in the kernel log changed at glitch time (the 24 "warnings" were the boot's
+splash-handover SMMU faults and the DSI PLL probe noise). The I2C buses all autosuspend after 250 ms; the
+interconnect summary showed the USB votes held as 0114 intends.
+
+The Fedora iceland port's kernel queue, fetched to tag q91k (branch `iceland-7.3-rc7-next`; the local clone had
+only the two base series), has the mechanism in q90c (21 Oct 2026, mzak): the display clock controller's PLLs run
+on the MX rail (the vendor tree gives dispcc vdd_mm and vdd_mx) and nothing on the display path votes MX once
+MDSS has taken over from the boot splash. MX then follows the other voters — the USB controller's CX vote at
+NOM (carried to MX by the RPMh dependency rule) while that controller is active, otherwise the ADSP's changing
+votes as the sensor hub streams — and the panel shows a frame torn from a row downwards while the MDP PLL runs
+at up to 1.95 GHz. That is why the host cable in hides the glitch and why 0114 alone only thins it. Fedora's
+record (CHANGELOG, 30 Oct) is that q90c plus q90d (= our 0114) cure it with the rails in auto mode; their earlier
+`glitchfix-rails` device-tree variant (LDOs in high-power mode) was a diagnostic from before the cause was found.
+
+0116 re-diffs q90c: dispcc `power-domains` MMCX + MX, `required-opps` low_svs + nom (the clock framework in our
+tree attaches both domains and sets each required OPP; the display GDSCs keep the controller runtime-active, so
+the vote is held exactly while the display is powered). The binding update is not carried. The #62 build (0115
+alone) was stopped at 42 % and restarted as #63 = #61 + 0115 + 0116 at 17:02 — the two changes act in disjoint
+conditions (0115 only when the Type-C mux is missing at the deferred-probe timeout) and 0115 keeps its own
+reproduction boot with `initcall_blacklist=wcd939x_usbss_driver_init`. Fedora extras seen and not taken:
+q90k/0012 (bonded video CTL flushed once per kickoff, a switch), the 0003-glitchfix panel power-timing switches
+(stock power edges, backlight after the first frame; q90p makes them iceland defaults), `dpu_bw_floor_pct`,
+q91e (dispcc DSI branches at disable-unused), q91b (DSC_CMN_MAIN_CNF reset). Their diagnostics
+`tools/diagnostics/glitch-probe` and `als-modes` are worth a read before any further glitch work.
