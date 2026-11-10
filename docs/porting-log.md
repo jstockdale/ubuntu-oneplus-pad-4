@@ -5263,3 +5263,33 @@ crashed, as Ubuntu makes them.
 **For the sessions that install trees (camera #67, SpeakerBoost H2):** any module or file tarball extracted as root
 needs `pack-tablet-tree.sh` and `--no-overwrite-dir`; the old `tar -czf … lib` form re-owns `/usr/lib/modules/7.3.0+`
 again, whatever the tablet's state is by then.
+
+## 2026-11-10, 10:00 (found 15:40) — the audio PD stopped answering after a logout and re-login (#67 boot); fixed by a reboot
+
+The owner reported no sound. The tablet was on kernel #67 (`#1 … Tue Nov 10 01:57:42`), booted at 02:42. The card was
+present and the ADSP running, but WirePlumber had no ALSA sink or source.
+
+What happened, from the kernel log and the journal:
+- **09:59:40** the desktop session was logged out; the owner logged back in at 09:59:46.
+- **09:59:41–09:59:50** the gdm-greeter's own PipeWire, filter-chain and WirePlumber started and held the card, then
+  stopped once the owner's PipeWire was up (09:59:48).
+- **10:00:01** (uptime 26,247 s) the APM stopped answering: `CMD timeout for [1001004]` (GRAPH_CLOSE), then `[1001003]`
+  (GRAPH_STOP), then `qcom-prm` timeouts for `[1001010]` and `[100100f]` (hardware-resource release and request),
+  18 timeouts until 10:01:15.
+- That gave `No graph found with id 0` (the card dead for the rest of the boot), `lpass-lpi-pinctrl … failed to enable
+  clk … -110`, SoundWire 7630000 "link failed to connect", WCD capture `-61` errors with WARN traces in
+  `swrm_runtime_suspend`, and at 10:01:07 WirePlumber's "Failed to create …HiFi__Speaker__sink" and "…HiFi__Mic__source".
+
+What still worked: battmgr (battery 100 % and charging), the sensor hub (libssc light 87 lux), no PDR, no remoteproc
+event. No SpeakerBoost daemon ran on that boot. The topology was the plain 2056 build (f9bfb173), and the loaded qdsp6
+modules were #66's (snd-q6apm ae62dc93…). None of the five boots before has these timeouts, and nothing in the docs
+records the APM hanging at a graph close before. Unknown: whether the logout → greeter → re-login handover alone causes
+it (a repeat on a known kernel would tell), or whether #67 has a part in it.
+
+The owner chose a reboot at 15:44. Audio came back: the speaker sink, the chain sink as the default, only the two known
+boot lines, battery 99 %, sensors up. That plain reboot came up on #67, not #66: boot_b's first 100,663,296 B hash to
+3492407e…, not boot-66's bc8f58ef…, so boot_b was re-flashed outside this session; the flash is the camera track's to
+record.
+
+Evidence is device-local under build/audio-work/sb-impl/evidence/2026-11-10/k67-apm-hang/. Next for the audio track:
+log out and back in once on purpose, with `dmesg -w` running, to see whether the handover reproduces the hang.
