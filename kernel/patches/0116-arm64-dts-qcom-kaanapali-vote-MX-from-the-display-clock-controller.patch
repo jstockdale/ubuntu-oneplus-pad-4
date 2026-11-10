@@ -1,0 +1,56 @@
+From 4000685216d6db90227a97811e2a87430f3798dc Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Mon, 9 Nov 2026 17:00:00 -0800
+Subject: [PATCH] arm64: dts: qcom: kaanapali: vote MX from the display clock
+ controller
+
+The display clock controller voted MMCX only. Its PLLs run on MX (the
+vendor tree gives dispcc vdd_mm and vdd_mx), and once the MDSS driver
+has taken over from the boot splash nothing on the display path votes
+MX. MX then follows the other voters: on the OnePlus Pad 4 the USB
+controller's CX vote (required-opps nom, carried to MX by the RPMh
+dependency rule) holds it while the controller is active, and when the
+controller runtime-suspends MX follows the ADSP's changing votes - the
+sensor hub streaming for GNOME's automatic brightness or rotation - and
+the panel shows a frame torn from a row downwards while the MDP PLL runs
+at up to 1.95 GHz. Keeping the USB controller's interconnect votes
+(0114) made the glitch rarer, not gone.
+
+Give dispcc its own MX vote: power-domains MMCX + MX, required-opps
+low_svs + nom. qcom_cc_really_probe() attaches both domains and sets
+each required OPP, and the display GDSCs keep the controller runtime
+active while they are on, so the vote is held exactly while the display
+is powered and dropped when it is off. NOM covers the MDP PLL at 650 MHz.
+
+Re-diffed from the Fedora iceland port's kernel queue (mzakamin-hub/
+iceland-linux q90c, author mzak <mzak.amin@gmail.com>, 21 Oct 2026),
+whose bisection found the mechanism; the binding update that goes with
+it (qcom,sm8550-dispcc.yaml: two power domains for kaanapali) is not
+carried here. Exit: drop when Perpetua or upstream carries the vote.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/kaanapali.dtsi | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/kaanapali.dtsi b/arch/arm64/boot/dts/qcom/kaanapali.dtsi
+index d6925406c9a9..851482069d9e 100644
+--- a/arch/arm64/boot/dts/qcom/kaanapali.dtsi
++++ b/arch/arm64/boot/dts/qcom/kaanapali.dtsi
+@@ -4908,8 +4908,10 @@ dispcc: clock-controller@9ba2000 {
+ 				 <&mdss_dsi1_phy DSI_BYTE_PLL_CLK>,
+ 				 <&mdss_dsi1_phy DSI_PIXEL_PLL_CLK>;
+ 
+-			power-domains = <&rpmhpd RPMHPD_MMCX>;
+-			required-opps = <&rpmhpd_opp_low_svs>;
++			power-domains = <&rpmhpd RPMHPD_MMCX>,
++					<&rpmhpd RPMHPD_MX>;
++			required-opps = <&rpmhpd_opp_low_svs>,
++					<&rpmhpd_opp_nom>;
+ 
+ 			#clock-cells = <1>;
+ 			#power-domain-cells = <1>;
+-- 
+2.53.0
+
