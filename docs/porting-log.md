@@ -5352,3 +5352,24 @@ topology and UCM pins on the rootfs; the owner rebooted at 15:44 and the speaker
 Next rungs: F-L1s (one strobe at low current, then stock's 2 A / 1.28 s, on #67); the led-1 drop and the
 flash-thermistor witness as their own DT-only RAM boots (the next free kernel numbers; #68 is SpeakerBoost H2's) before
 any long soak above 100 mA; CAM0a once G0 is redone on its bundle (P0 done: reset pads at source 0).
+
+## 2026-11-10, 15:49–15:53 — the logout hang, repeated twice on purpose: not reproduced
+
+On #67 from boot_b (rebooted 15:44), with dmesg and the journal recorded live from the host and the torch off, the
+owner logged out and back in twice.
+- **Round A** (15:51:45–15:52:00), nothing playing. The greeter's PipeWire took the card at 15:51:46, the owner's
+  started at 15:51:58, and the greeter's stopped at 15:52:00.
+- **Round B** (15:52:54–15:53:11), Chrome playing through the chain sink at logout, closed by the logout and playing
+  again after the re-login.
+
+Both times the DSP kept answering. There was no `CMD timeout` beyond the boot's known `[1001021]`, the sink and source
+came back, the silent mic probe opened and closed a graph 20 s after each handover, and the owner heard sound. The only
+kernel lines were the known SoundWire 6ad0000 clash (with one wcd9390 parity error) at the re-login.
+
+So the handover has run four times on #67 and hung once: at 02:55 (torch lit, no hang), at 09:59 (torch lit, hang),
+and in A and B (torch off, no hang). Neither an open stream nor the torch is sufficient. It looks like an intermittent
+race at the APM. Until it is understood:
+- no logout or user switch during an SB flight;
+- if it recurs, keep the boot as it is for evidence before the reboot.
+
+Evidence is in build/audio-work/sb-impl/evidence/2026-11-10/logout-repro/.
