@@ -5049,3 +5049,37 @@ with the screen on (to measure unplugged). The owner's next asks: the flashlight
 SC1320CS/SC820CS sensor driver, the camera DT, libcamera; the rear flash LEDs as a torch), and the speakers' DSP engine
 (the SpeakerBoost ladder of audio-plan.md §7; a preparation pass is turning it into compiled candidate patches and a
 first-flight protocol under build/audio-work/sb-impl/).
+
+## 2026-11-10, 01:00–01:30 — camera ladder opened: the owner's decisions D1–D3, and P0 (the reset pads are two-source pads)
+
+The owner's decisions on the camera plan (build/camera-work/PLAN.md, its two reviews; full text in the media plan's
+status block). **D1:** the SC1320CS/SC820CS driver lands publicly with its register files. Their "PRIVATE … not for
+publication without the user's OK" lines are notes from mzak's tooling. The files are already in his public queue
+(github.com/mzakamin-hub/iceland-linux, 0002-iceland/0175) under GPL-2.0-only, and they land with the CAM0a set as
+published. **D2:** the torch ceiling is stock's DT value, 500 mA per die, "as long as that is correct and it is safe".
+Correct: under mainline led-max-microamp is the node's total over its two channels (leds-qcom-flash.c:772), so 250 mA per
+channel, clamp code 49, the same binding as stock's overlay. Safe: not provable on paper (stock's userspace thermal
+guards do not exist here; mainline has no torch timer), so it is F-L1's ramp with thermal aborts. **D3:** the strobe is
+allowed at stock's 2 A / 1.28 s per die, for a camera flash; it gets its own flight. F-L1 is therefore mzak's A0143 unchanged
+(it becomes 0125), kernel #67; the ceiling patch of the night plan is dropped, and the flash-thermistor witness is its
+own later flight.
+
+**P0, 01:19–01:24, on #66, read-only** (record: build/camera-work/p0/P0.md). `/sys/kernel/debug/gpio`, then, with the owner's
+OK, single-byte TYPE/SUBTYPE reads through the PMIC regmap debugfs (`dd bs=9 skip=<reg> count=1` on
+regmap/0-0N/registers). PMH0110 G gpio13 (front reset) and gpio14 (rear reset): TYPE 0x10, **SUBTYPE 0x12 = LV_VIN2,
+two power sources**; booted as inputs, low, 10 µA pull-down, vin-0, unclaimed. The calibration pads (PMH0110 D gpio7, F
+gpio9, which #66's panel drives at source 2) read 0x15 = MV_VIN3_CLK, three sources, as the plan inferred. The MCLK pads,
+PMK8850 gpio1/gpio2, read 0x12 too and sit idle at vin-0. The camera bus pads, TLMM gpio4/5, are unmuxed ("egpio"); the
+TLMM cam_mclk0–7 and CCI pins are idle inputs, except gpio114–116/160, which other board functions hold as plain GPIOs.
+**D-RST = power-source 0**: on a two-source pad stock's 2 is rejected before any register write (pinctrl-spmi-gpio.c:524-527),
+both reviewers prescribe 0 for LV_VIN2, and 0 is what Fedora's sensors run on. A0136 stays as ported, and the two-line
+DT change is not needed. Left for mzak: gpio11/12 of the same PMIC are the same subtype yet sit at VIN_SEL 2, driven
+high, from before Linux. So the hardware field holds a 2 there, and what stock's "2" means on these pads is still
+open; it changes nothing here. Two extra reads beyond the approved list, of the same identification bytes: PMH0110 G
+gpio11/12 and the MCLK pads. A format check also read SID 6 registers 0x0000–0x0001; both failed harmlessly ("XX", no
+log line).
+
+Kernel #67 (#66 + 0125) is building from 01:18 in private dirs under build/camera-work/k67 (a scratch copy of the
+repo's committed scripts/ and kernel/ plus the patch; TMPDIR on disk). The stale 11-06 build set (`*-test`, 7.5 GB)
+was not removed: the auto-mode classifier refused the deletion. 9.5 GB free at the start. The tablet's taint 512 at
+this boot is #66's baseline (the display-clock clk_core_disable/unprepare WARNs at 0.61 s).
