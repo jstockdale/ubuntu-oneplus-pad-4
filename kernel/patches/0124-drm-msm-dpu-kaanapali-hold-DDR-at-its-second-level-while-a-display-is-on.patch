@@ -1,0 +1,56 @@
+From 8cfaf69e56910378f539f89add7e92fa8da6edef Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Mon, 9 Nov 2026 20:54:41 -0800
+Subject: [PATCH] drm/msm/dpu: kaanapali: hold DDR at its second level while a
+ display is on
+
+min_dram_ib is the peak bandwidth the DPU votes on its DDR path for
+every active CRTC; the catalog gives kaanapali 800000 kB/s, which the
+interconnect maps to the DDR's lowest level (547 MHz: the DDR level is
+the aggregated peak divided by four, and 2188000 kB/s is the edge of the
+547 MHz step). Nothing else on an idle OnePlus Pad 4 holds DDR higher,
+so with the screen on the DDR sits at 547 MHz and switches up and back
+once a second or so as the CPU bandwidth monitors and the ADSP vote.
+
+Every so often one of those switches costs a frame: the panel (a bonded
+dual-DSI video-mode LCD with DSC) shows garbage from some row down and
+recovers at the next frame. The DPU reports no INTF underrun through it
+(the vsync interrupt was live, the counter stayed at 0), the display's
+SMMU takes no fault and the DSI host logs no error - the disturbance is
+past the fetch, on the link or in the pipeline clocks, and it tracks the
+DDR switching: holding the display's peak vote at 2500000 kB/s through
+the debugfs FIXED perf mode on the running kernel kept DDR at 1353 MHz
+(ddr_stats: zero time at 547 MHz) and the glitch did not appear in an
+hour of use with the sensor hub streaming, the condition that otherwise
+produces it within minutes; the same vote lowered to 2100000 kB/s lets
+DDR fall back to 547 MHz.
+
+Raise min_dram_ib to 2500000 kB/s: the vote is held exactly while a
+CRTC is on and dropped with the display (dpu_runtime_suspend zeroes the
+paths), so screen-off and suspend are unchanged. The Fedora iceland port
+reached the same DDR floor by accident: its USB controller's SuperSpeed
+interconnect vote (2500000 kB/s peak) does the same when kept across
+runtime suspend (their q90d), and their display glitch went with it.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h
+index 85f455a9f29c..92435fd229ec 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h
+@@ -429,7 +429,7 @@ static const struct dpu_perf_cfg kaanapali_perf_data = {
+ 	.max_bw_high = 30200000,
+ 	.min_core_ib = 2500000,
+ 	.min_llcc_ib = 0,
+-	.min_dram_ib = 800000,
++	.min_dram_ib = 2500000,
+ 	.min_prefill_lines = 35,
+ 	.danger_lut_tbl = {0x0ffff, 0x0ffff, 0x0},
+ 	.safe_lut_tbl = {0xff00, 0xff00, 0xffff},
+-- 
+2.53.0
+
