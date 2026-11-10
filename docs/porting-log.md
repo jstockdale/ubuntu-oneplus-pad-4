@@ -4966,3 +4966,34 @@ q90k/0012 (bonded video CTL flushed once per kickoff, a switch), the 0003-glitch
 (stock power edges, backlight after the first frame; q90p makes them iceland defaults), `dpu_bw_floor_pct`,
 q91e (dispcc DSI branches at disable-unused), q91b (DSC_CMN_MAIN_CNF reset). Their diagnostics
 `tools/diagnostics/glitch-probe` and `als-modes` are worth a read before any further glitch work.
+
+## 2026-11-09, 17:50–20:10 — kernel #63 flown (MX held, glitch stays); the stream alone does it; three display-engine defects found; #64 and #65
+
+#63 RAM-booted at 17:50 with the MX vote working (`mx on 256`, held by the display clock controller) — and the owner
+saw glitches within minutes. Stage tests settled the trigger: with automatic brightness off and the brightness fixed,
+`monitor-sensor --light` streaming the stk36c01 (on-change, 5 Hz as libssc requests it) through iio-sensor-proxy
+reproduced the glitch, and killing that stream ended it at once ("I think that fixed it"). The owner's description:
+not shifted or torn — the pixels are garbage from a row down, the whole frame glitches. One glitch was called out
+seconds after the top-bar clock redraw at 18:18:00, i.e. it rides on frame updates.
+
+A read-only multi-agent research pass (four readers, a synthesizer, two adversarial reviewers; notes and candidate
+patches in build/display-work/underrun/, never committed) corrected two of the evening's conclusions and found the
+rest: the DPU underrun counter is unreliable as a glitch detector — its interrupt is unregistered 58 ms after the last
+frame (RC idle), the count is zeroed at every re-enable and gains 1/1 at every blank (the slave's cleanup resets the
+shared CTL while the master scans out, Fedora 0363); and the display subsystem's SMMU stream (SID 0x800) took 626
+context faults on the #63 boot, ten of them logged — a retired framebuffer unmapped while the frame in flight is still
+fetched (Baryshkov's unmerged series "fd-kms-fix-smmu", Fedora 0375–0377). Fedora's own feature record names the
+kernel that cured "the lower-quarter flicker whenever a sensor streamed through iio-sensor-proxy": q89k, whose two DPU
+fixes are 0314 (the pending frame counted before the kickoff; without it the encoder never idles — our #63 showed the
+vsync interrupt at 120/s on a static desktop) and 0315 (the frame-done timer). Fedora's 0347 (mzak) adds the third
+defect: both DSC blocks reprogrammed and their flush bit set on every commit, which Fedora runs with `dpu_dsc_once`
+on since q90p.
+
+Ported, original authors kept, every object compiled: 0117 (DSC once, default on, `msm.dpu_dsc_once` runtime), 0118–0120
+(framebuffer pin state serialised, the refcount leak, release after a vblank), 0121 (slave teardown after both timing
+engines stop), 0122–0123 (pending-frame count, frame-done timer). Kernel #64 = #63 + 0117 (boot-64-44cf771d) and
+#65 = #64 + 0118–0123 (boot-65-c5a18d2d, 122 patches, uname #63) were bundled by 20:09. The research also showed that
+Fedora's USB fix held their DDR at 1353 MHz through a SuperSpeed controller's 2.5 GB/s peak vote, which our
+high-speed-only port does not have (our DDR sits at its 547 MHz floor with the display's 800 MB/s peak); a display
+bandwidth floor patch is held as a later candidate. Device package 0.2.47 (the PCIe wake-line disarm as a udev rule,
+after the tmpfiles write was found racing the root port) is built and waits for the owner's go.
