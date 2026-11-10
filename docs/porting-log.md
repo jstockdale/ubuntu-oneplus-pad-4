@@ -4997,3 +4997,34 @@ Fedora's USB fix held their DDR at 1353 MHz through a SuperSpeed controller's 2.
 high-speed-only port does not have (our DDR sits at its 547 MHz floor with the display's 800 MB/s peak); a display
 bandwidth floor patch is held as a later candidate. Device package 0.2.47 (the PCIe wake-line disarm as a udev rule,
 after the tmpfiles write was found racing the root port) is built and waits for the owner's go.
+
+## 2026-11-09, 20:24–21:00 — kernel #65: still glitching; the cure found live: a DDR floor while the display is on
+
+#65 (DSC programmed once, the framebuffer released after a vblank, the slave teardown, the pending-frame fixes) RAM-booted
+at 20:24 and glitched within two minutes with no sensor streaming. With a 10 Hz `watch` keeping the encoder out of idle
+(so the underrun interrupt stayed registered), a called-out glitch at 20:43:35 left the underrun counter at 0 and the
+SMMU fault count flat (all 580 faults on the boot are at 1.57 s — the splash handover); full-screen random noise and a
+flat grey glitched at the same rate with automatic brightness on and not at all with it off. So: not a fetch underrun,
+not a translation fault, not content; a disturbance of the display path past the fetch that follows the system's
+activity when a sensor streams.
+
+The research pass's F4 pointed the way: Fedora's cure (q90d, the USB controller keeping its interconnect votes) works
+on their tablet because their controller is SuperSpeed and votes 2.5 GB/s peak, which holds DDR at its 1353 MHz level;
+our port is high-speed only, votes 0.7 GB/s, and nothing holds DDR above its 547 MHz floor — the memory controller's
+statistics showed 78 % of the boot there, with the frequency switching about once a second with the CPU bandwidth
+monitors and the ADSP. At 20:45 the debugfs FIXED perf mode gave the display a 2500000 kB/s peak vote (ab 6071500, the
+primary plus the cursor; core clock 650 MHz): the display row read 6071500/2500000 on the bus, ddr_stats recorded zero
+time at 547 MHz, and the glitch stopped under the condition that produces it within minutes — the owner confirmed over
+the following hour, through a suspend/resume as well. A control at 2100000 kB/s (below the 2188000 edge of the 547 MHz
+step) was on the bus for a minute before the owner asked to keep the floor for a longer confirmation. The permanent form
+is 0124: the kaanapali DPU catalog's `min_dram_ib` raised from 800000 to 2500000 kB/s — the identical vote, held only
+while a CRTC is on and dropped with the display. Kernel #66 = #65 + 0124 builds from 20:54. The owner's decision: bake
+the 1353 MHz floor; revisit the 547 MHz level later for power, once the mechanism (a CX-corner step under the DSI
+PHY/PLL during the switch is the working guess) is understood. The DSC-level research pass keeps running for the
+upstream story; whether the earlier display fixes (0117–0123) stay is a cleanup question, not a flight one.
+
+Side findings: the Software Updater installed Ubuntu's Snapdragon X Elite laptop enablement (hwe-qcom-x1e-meta,
+ubuntu-x1e-settings, -nogrub, with libcamera's PipeWire plugin and protection-domain-mapper) at 20:25 — harmless here
+(pd-mapper masked by our postinst, no grub, our boot image carries its own initramfs) but useless; removed and pinned
+off at 20:57 (device package 0.2.48 carries the pin and 0.2.47's PCIe wake udev rule). The power key's three refused
+presses at 20:51 were logind's "BlockedByInhibit": the updater's sleep inhibitor; the fourth press suspended cleanly.

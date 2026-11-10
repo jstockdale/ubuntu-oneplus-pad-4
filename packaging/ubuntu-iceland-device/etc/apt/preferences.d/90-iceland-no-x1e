@@ -1,0 +1,8 @@
+# Ubuntu offers its Snapdragon X Elite laptop enablement (hwe-qcom-x1e-meta and the
+# ubuntu-x1e-settings pair: a grub snippet, X1E initramfs hooks, a WirePlumber wait for
+# camera nodes, protection-domain-mapper) to every arm64 Qualcomm machine through the
+# Software Updater. This is a OnePlus Pad 4 with its own device package: keep them off.
+# (0.2.48, 2026-11-09; the owner removed them after an update installed them.)
+Package: hwe-qcom-x1e-meta ubuntu-x1e-settings ubuntu-x1e-settings-nogrub
+Pin: release *
+Pin-Priority: -1
