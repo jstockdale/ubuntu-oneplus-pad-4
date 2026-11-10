@@ -103,6 +103,10 @@ case "$1" in
 						udevadm trigger --action=change "$ev" >/dev/null 2>&1 || true
 				done
 				systemd-tmpfiles --create /usr/lib/tmpfiles.d/iceland-sleep.conf >/dev/null 2>&1 || true
+				# 0.2.47: the PCIe wake disarm is a udev rule now (72-iceland-pcie-wake.rules): the
+				# tmpfiles write ran before the root port existed (2.7 s vs 3.0 s on the #63 boot)
+				# and lost silently; replay the add event so the rule applies on this boot too.
+				udevadm trigger --action=add --subsystem-match=pci --sysname-match=0000:00:00.0 >/dev/null 2>&1 || true
 				# 0.2.44: the hub tree's group/modes, and the udev settings on the ADSP FastRPC nodes
 				systemd-tmpfiles --create /usr/lib/tmpfiles.d/iceland-dsp-tree.conf >/dev/null 2>&1 || true
 				# 0.2.45 (Q32 F1): the retention idle state off, now and at every boot

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# PCIe WAKE# (GPIO 104, pulled up) is armed as a level-high wake interrupt and
+# wakes the tablet at once after suspend. tmpfiles.d/iceland-sleep.conf writes
+# the same sysfs file, but systemd-tmpfiles-setup runs at ~2.7 s and the root
+# port appears at ~3.0 s (kernel #63 boot, 2026-11-09), so that write races
+# the device and loses silently. Disarm it from the device's own add event.
+ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:00:00.0", ATTR{power/wakeup}="disabled"
