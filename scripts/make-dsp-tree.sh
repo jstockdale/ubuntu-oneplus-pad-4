@@ -44,5 +44,7 @@ find "$tree" -type d -exec chmod 0755 {} +; find "$tree" -type f -exec chmod 064
 chmod -R u=rwX,go= "$tree/sensors/registry"
 (cd "$out" && find usr -type f -print0 | sort -z | xargs -0 sha256sum >MANIFEST.sha256)
 rm -rf "$work/odm"
+echo "6. tarball: the iceland/ subtree only, root-owned, no usr/ ancestors (see pack-tablet-tree.sh)"
+"$(dirname "$0")/pack-tablet-tree.sh" "$out" "$out.tar.gz" usr/share/qcom/kaanapali/OnePlus/iceland
 echo "tree: $tree ($(find "$tree" -type f | wc -l) files, $(du -sh "$tree" | cut -f1)); manifest $out/MANIFEST.sha256"
 for d in sensors/config odm/sensor dsp/adsp sensors/registry socinfo; do printf '  %-18s %4d files\n' "$d" "$(find "$tree/$d" -type f | wc -l)"; done

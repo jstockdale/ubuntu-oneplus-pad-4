@@ -129,11 +129,12 @@ tar -C "$rootfs" --numeric-owner --acls --one-file-system \
 echo 'merging the firmware overlay'
 # --owner=0 --group=0, not --numeric-owner: the overlay may be staged by an
 # unprivileged builder, and firmware must be root-owned in the image
-# whoever staged it.  --keep-directory-symlink: the image's /lib is the
+# whoever staged it; --mode=go-w: nor group-writable, whatever the stager's
+# umask was.  --keep-directory-symlink: the image's /lib is the
 # usr-merge symlink, and extracting the overlay's ./lib/ over it would
 # otherwise replace it with a bare directory (the same trap the modules
 # staging fell into).
-tar -C "$overlay" --owner=0 --group=0 --exclude=PROVENANCE.json -cf - . \
+tar -C "$overlay" --owner=0 --group=0 --mode=go-w --exclude=PROVENANCE.json -cf - . \
 	| tar -C "$mnt" --numeric-owner --keep-directory-symlink -xf -
 install -m 0644 "$overlay/PROVENANCE.json" "$mnt/usr/lib/iceland-firmware-provenance.json"
 

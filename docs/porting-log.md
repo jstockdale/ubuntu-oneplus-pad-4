@@ -5170,3 +5170,84 @@ Next:
    - Flight 3, SB2b: the reusable 12 MiB heap with VMIDs; decide review-2 R6's recovery-disable first;
    - Flight 4, SB1-K: the whole qdsp6 module set with the plain topology;
    - Flight 5, SB3: AMDB registration through the tx topology.
+
+## 2026-11-10, 01:38–01:58 — /usr, /usr/share and the module tree belong to the desktop user: two ad-hoc tarballs did it, not the device package
+
+SpeakerBoost session 1 found `/usr` and `/usr/share` at ubuntu:ubuntu 0775 and left them alone. This session did the
+read-only census on the tablet (kernel #66, device 0.2.48) and the host-side trace. **Nothing on the tablet was
+changed**; the fix below waits for the owner's go.
+
+Census (`/` to depth 3, all of /usr /etc /lib /var /opt /boot, against `dpkg-statoverride --list` and base-files):
+- The eight statoverrides match, and so do `/`, /etc, /var, /boot, /opt, /root, /usr/local, /tmp, /var/tmp, /var/mail
+  and /var/crash. /etc holds nothing group- or world-writable.
+- **Wrong, ubuntu:ubuntu 0775:** `/usr`, `/usr/share`, `/usr/share/qcom`, `/usr/share/qcom/kaanapali`,
+  `/usr/share/qcom/kaanapali/OnePlus` (five directories). And the whole module tree `/usr/lib/modules/7.3.0+`: 1,195
+  paths, 251 directories at 0775 and 944 files at 0664. Their `.ko.zst` are loaded by root's modprobe/udev.
+- **Wrong, minor:** `/usr/lib/modules` itself root:root 0775 (no user can use the group bit); the drop-in directory
+  `/usr/lib/systemd/system/serial-getty@ttyGS0.service.d` root:root 0775 (the device package carries it at 0755; who
+  made it 0775 is not found, its birth time 2026-09-16 08:13 being a pre-sync boot clock); three backup files in /var/backups/iceland
+  ubuntu-owned 0664.
+- Ubuntu's own, not defects: sssd, tss, snapd assertions 0664, /var/lib/AccountsService 0775, /var/log root:syslog
+  0775, /usr/share/ppd/custom, /var/lib/BrlAPI 1777, gdm3's seat0 uid.
+- The user `ubuntu` has passwordless sudo, so this takes nothing from the owner; it is hygiene against anything running
+  as `ubuntu` without sudo (a browser, a build) that could now add a file under /usr or replace a module root loads.
+
+**Cause 1, the five directories: the sensors rung's `dsp-tree.tar.gz`.** The host tarball (out/dsp-tree.tar.gz, made
+2026-11-07 23:15 from make-dsp-tree.sh's output by the unprivileged builder) begins with the entries `usr/`,
+`usr/share/`, `usr/share/qcom/`, `usr/share/qcom/kaanapali/` and `.../OnePlus/`, all jstockdale/jstockdale 0775 (`mkdir
+-p` under umask 0002), mtime 23:08:57. Uid 1000 is `ubuntu` on the tablet. The S-series notes' S2 runbook says "unpack
+/var/tmp/dsp-tree.tar.gz to / (root; then chgrp -R fastrpc + chmod …)". tar run by root applies every entry's owner,
+mode and mtime, ancestors included. The evidence, since the command itself is in no log (the tablet's auth.log has no
+sudo line but a heartbeat loop's between 2026-11-07 23:10 and 2026-11-08 00:07, the stretch before the 00:04 incident):
+- `/usr`, `/usr/share/qcom` and `/usr/share/qcom/kaanapali` carry mtime 2026-11-07 23:08:57.000000000, a whole second,
+  where the host staging directories read 23:08:57.274: a tar-restored mtime, not a write on the tablet;
+- `/usr/share/qcom`, `kaanapali` and `OnePlus/iceland` have the same birth time, 2026-11-08 00:03:26.376: one extraction
+  created all three;
+- the leaf was fixed and the ancestors never were: auth.log 2026-11-08 01:03:52 holds `chown -R root:fastrpc` and the
+  0750/0640 `find … chmod`, all on `…/OnePlus/iceland` only, and the boot-time tmpfiles `Z` line covers the same subtree.
+  That is why the leaf is root:fastrpc 0750 and its parents are ubuntu:ubuntu 0775.
+
+**Cause 2, the module tree: `tablet-modules-7.3.0+-kernelNN.tar.gz`.** These host tarballs (entries `lib/modules/7.3.0+/…`
+at jstockdale 0775/0664, made by no script in the repo) were unpacked as root onto the tablet. The tree's directory and
+file mtimes are 2026-11-04 22:03–22:04, whole seconds, the kernel #49 tarball's; five modules (nt36536_ts, the pogo
+keyboard, the three sc8547) and every `modules.*` file depmod writes are root-owned from later hand installs and
+depmod runs. The 0775 on `/usr/lib/modules` itself (root:root, whole-second mtime from 10-30, the image's date) is what the
+rootfs build's module stage (build-ubuntu-rootfs.sh) and the overlay merge (build-rootfs-image.sh) produce: they force
+`--owner=0` but keep the builder's modes.
+
+**Not the cause: the device package.** build-device-package.sh already uses `--root-owner-group` and pins 0755/0644;
+the 0.2.48 deb has 54 directory entries, all root/root 0755, and the tablet's copy has the same sha256 as the host's.
+Installing 0.2.48 at 22:15 on 11-09 left `/usr` at 0775 and the serial-getty drop-in directory at 0775: dpkg keeps the
+metadata of a directory that already exists, so no package version will repair this, and none caused it. The rootfs
+overlay shows no group-writable directory within four levels.
+
+**Fix on the tablet (proposed, not applied).** Metadata only, ctime moves and mtime does not; the SpeakerBoost paths
+(`OnePlus/iceland-audiopd`, /var/tmp/sb, /usr/local/libexec/iceland-sb) are not named, and `OnePlus` is changed without
+`-R`, so the root:fastrpc 0750 children stay as they are:
+```
+sudo chown root:root /usr /usr/share /usr/share/qcom /usr/share/qcom/kaanapali /usr/share/qcom/kaanapali/OnePlus
+sudo chmod 0755      /usr /usr/share /usr/share/qcom /usr/share/qcom/kaanapali /usr/share/qcom/kaanapali/OnePlus
+sudo chown -R root:root /usr/lib/modules
+sudo find /usr/lib/modules -xdev -type d -exec chmod 0755 {} +
+sudo find /usr/lib/modules -xdev -type f -exec chmod 0644 {} +
+sudo chmod 0755 '/usr/lib/systemd/system/serial-getty@ttyGS0.service.d'
+sudo chown root:root /var/backups/iceland/*.prev /var/backups/iceland/nt36536_ts.ko.zst.42
+sudo chmod 0644      /var/backups/iceland/*.prev /var/backups/iceland/nt36536_ts.ko.zst.42
+```
+After it, anything that copies into /usr/lib/modules as `ubuntu` needs sudo, as the depmod step already does.
+
+**Fix in the repo (committed, host only).**
+- scripts/pack-tablet-tree.sh packs a staged tree for a root extraction: leaf paths only (it refuses fewer than three
+  components, so no system directory is ever an entry), `--owner=0 --group=0 --numeric-owner --mode=go-w`, then verifies
+  the finished archive (root-owned, no group/other write, no entry outside the named paths). The install line is
+  `tar -C / --no-overwrite-dir -xzf`, which keeps the metadata of directories that already exist.
+- scripts/make-dsp-tree.sh now ends by calling it for `iceland/`, so `out/dsp-tree.tar.gz` is regenerated clean. The
+  existing out/dsp-tree.tar.gz is still the faulty one and has been left in place; repack before any reuse.
+- build-ubuntu-rootfs.sh (module stage) and build-rootfs-image.sh (overlay merge) gained `--mode=go-w`, so the next image
+  has `/usr/lib/modules` at 0755.
+- tests/check-pack-tablet-tree.sh builds the umask-0002 tree and proves the archive; it also ran against the real
+  dsp-tree (563 entries) and modules-root (1,211 entries) into scratch.
+
+**For the sessions that install trees (camera #67, SpeakerBoost H2):** any module or file tarball extracted as root
+needs `pack-tablet-tree.sh` and `--no-overwrite-dir`; the old `tar -czf … lib` form re-owns `/usr/lib/modules/7.3.0+`
+again, whatever the tablet's state is by then.

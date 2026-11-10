@@ -407,12 +407,14 @@ if [ -n "$kernel_release" ] && [ -d "$modules_root" ]; then
 	echo "staging kernel modules from $modules_root"
 	# --owner=0 --group=0: the kernel build may run unprivileged (it needs
 	# no root), and modules must land root-owned in the image regardless of
-	# who built them.  --keep-directory-symlink: the rootfs is usr-merged
+	# who built them; --mode=go-w: the build's umask 0002 would otherwise
+	# leave /usr/lib/modules root:root 0775 in the image.
+	# --keep-directory-symlink: the rootfs is usr-merged
 	# (/lib is a symlink to usr/lib) and tar otherwise REPLACES that
 	# symlink with a real directory holding only modules/, severing
 	# /lib/ld-linux-aarch64.so.1 and every chroot after it — the exact
 	# failure the first rootfs build died on.
-	tar -C "$modules_root" --owner=0 --group=0 -cf - . \
+	tar -C "$modules_root" --owner=0 --group=0 --mode=go-w -cf - . \
 		| tar -C "$rootfs" --keep-directory-symlink -xf -
 	chroot "$rootfs" depmod -a "$kernel_release"
 	# initramfs-tools reads /boot/config-<release> to verify the kernel
