@@ -5174,8 +5174,8 @@ Next:
 ## 2026-11-10, 01:38–01:58 — /usr, /usr/share and the module tree belong to the desktop user: two ad-hoc tarballs did it, not the device package
 
 SpeakerBoost session 1 found `/usr` and `/usr/share` at ubuntu:ubuntu 0775 and left them alone. This session did the
-read-only census on the tablet (kernel #66, device 0.2.48) and the host-side trace. **Nothing on the tablet was
-changed**; the fix below waits for the owner's go.
+read-only census on the tablet (kernel #66, device 0.2.48) and the host-side trace; the owner then approved the fix,
+which was applied at 01:53 and verified (below).
 
 Census (`/` to depth 3, all of /usr /etc /lib /var /opt /boot, against `dpkg-statoverride --list` and base-files):
 - The eight statoverrides match, and so do `/`, /etc, /var, /boot, /opt, /root, /usr/local, /tmp, /var/tmp, /var/mail
@@ -5221,7 +5221,7 @@ Installing 0.2.48 at 22:15 on 11-09 left `/usr` at 0775 and the serial-getty dro
 metadata of a directory that already exists, so no package version will repair this, and none caused it. The rootfs
 overlay shows no group-writable directory within four levels.
 
-**Fix on the tablet (proposed, not applied).** Metadata only, ctime moves and mtime does not; the SpeakerBoost paths
+**Fix on the tablet (applied 01:53 with the owner's go).** Metadata only, ctime moves and mtime does not; the SpeakerBoost paths
 (`OnePlus/iceland-audiopd`, /var/tmp/sb, /usr/local/libexec/iceland-sb) are not named, and `OnePlus` is changed without
 `-R`, so the root:fastrpc 0750 children stay as they are:
 ```
@@ -5235,6 +5235,15 @@ sudo chown root:root /var/backups/iceland/*.prev /var/backups/iceland/nt36536_ts
 sudo chmod 0644      /var/backups/iceland/*.prev /var/backups/iceland/nt36536_ts.ko.zst.42
 ```
 After it, anything that copies into /usr/lib/modules as `ubuntu` needs sudo, as the depmod step already does.
+
+Verified on the tablet afterwards, by a fresh census and not by the script's own report: the five directories, the
+drop-in directory and `/usr/lib/modules` are root:root 0755; the module tree has 0 paths that are not root:root with
+directories 0755 and files 0644 (1,196 before); nothing under /usr or /var/backups has a uid or gid of 1000 or more;
+`/usr` still has its tar-restored mtime 23:08:57.000, so only ctime moved; `OnePlus/iceland` and `iceland-audiopd`
+are still root:fastrpc 0750 with unchanged mtimes, and /var/tmp/sb and /usr/local/libexec/iceland-sb are untouched;
+no failed unit, `systemctl is-system-running` = running, the sensor hub and the proxy active, `modinfo` resolves a
+module, `depmod -n` clean. The two ubuntu-owned files left in /var/crash are apport's, owned by the user whose process
+crashed, as Ubuntu makes them.
 
 **Fix in the repo (committed, host only).**
 - scripts/pack-tablet-tree.sh packs a staged tree for a root extraction: leaf paths only (it refuses fewer than three
