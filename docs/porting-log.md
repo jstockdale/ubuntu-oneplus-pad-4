@@ -5251,7 +5251,9 @@ crashed, as Ubuntu makes them.
   the finished archive (root-owned, no group/other write, no entry outside the named paths). The install line is
   `tar -C / --no-overwrite-dir -xzf`, which keeps the metadata of directories that already exist.
 - scripts/make-dsp-tree.sh now ends by calling it for `iceland/`, so `out/dsp-tree.tar.gz` is regenerated clean. The
-  existing out/dsp-tree.tar.gz is still the faulty one and has been left in place; repack before any reuse.
+  faulty out/dsp-tree.tar.gz was repacked at 01:57 from the staged tree (manifest verified before and after: 553 files,
+  563 entries, root-owned, no ancestors, 0600). The tablet's /var/tmp/dsp-tree.tar.gz is still the old copy, ubuntu-owned
+  0664, and holds this unit's calibration; it is not touched until the owner says.
 - build-ubuntu-rootfs.sh (module stage) and build-rootfs-image.sh (overlay merge) gained `--mode=go-w`, so the next image
   has `/usr/lib/modules` at 0755.
 - tests/check-pack-tablet-tree.sh builds the umask-0002 tree and proves the archive; it also ran against the real
