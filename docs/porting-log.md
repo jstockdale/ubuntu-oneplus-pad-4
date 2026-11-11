@@ -5508,3 +5508,22 @@ So neither the torch path nor a USB-C cable event triggers the hang by itself.
 
 Rule kept: an SB flight stops at the first `CMD timeout` and is not judged on that boot. Evidence is in
 build/audio-work/sb-impl/evidence/2026-11-10/k67-apm-1640/.
+
+**Correction (16:59 entry, from the flashlight session's exact record).**
+- The 16:39:50 "refused strobe attempt" ran at 16:40:09.66, 14 s after the first GRAPH_START that got no answer
+  (≈ 16:39:55.9). It wrote nothing: reads of the PMH0101 flash block, the temp alarm, the ADC and battmgr only.
+- Nothing touched the tablet between 16:38:43.88 and 16:40:09.66.
+- All LED register writes on that boot (strobes S1–S4, 16:42–16:44) came after the hang.
+- iceland-torch-guard writes 0 to both LEDs on every trigger. Only its log line depends on a lit LED, and regmap skips
+  unchanged values. So the clean handovers did write, with no register change.
+
+The flash-LED hypothesis is withdrawn. Of the three cases, only 09:59:40 had a real LED transition (a lit 370 mA torch
+turned off), and the 16:54 test repeated exactly that with no hang. What the clear cases share is **a graph operation
+coinciding with codec-bus activity on LPASS**:
+- at 16:39:55.8 the wcd9390 (USB-C audio mux) parity error from the unplug, then a speaker GRAPH_START 0.1 s later;
+- at 10:00 the session handover, whose WirePlumber restarts the SoundWire 6ad0000 clash also accompanies.
+
+In the 16:57–16:58 cable test no graph started within a fraction of a second of a cable event (each probe ran 2 s or
+more after it). That leaves the coincidence itself untested. The morning case's PRM timeouts (hardware-resource
+release/request, the LPASS clocks) make a clock-vote conflict inside the DSP the next thing to look at. A test would
+start a tone or probe at the moment of an unplug.
