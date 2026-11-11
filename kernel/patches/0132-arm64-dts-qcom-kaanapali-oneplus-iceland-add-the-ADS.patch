@@ -1,0 +1,94 @@
+From 973e8d45409d31fb98bb9e83f62338749ef20b40 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Tue, 10 Nov 2026 01:46:46 -0800
+Subject: [PATCH] arm64: dts: qcom: kaanapali-oneplus-iceland: add the ADSP
+ FastRPC remote heap
+
+The ADSP's audio PD is created by its HLOS client with
+FASTRPC_IOCTL_INIT_CREATE_STATIC and a remote heap for the modules the
+DSP loads at run time. The fastrpc driver allocates that heap from the
+DMA memory of the channel's rpmsg device, and hands it to the DSP only
+when the channel's node has qcom,vmids: it then assigns the heap to
+those VMs and passes it as the process's one page entry
+(fastrpc_init_create_static_process()). Without them the DSP gets no
+pages. The node has neither a memory-region nor qcom,vmids, so the heap
+comes from the default CMA area, and the driver reports "no reserved
+DMA memory for FASTRPC" at probe.
+
+Describe the heap region of this tablet's factory device tree and hand
+it to the ADSP FastRPC node, with qcom,vmids = <0x16 0x25> (LPASS and
+ADSP_HEAP). The region is adsp_heap_region, the same in all 14 DTBs of
+the vendor_boot: a 12 MiB reusable shared-dma-pool below 4 GiB, 4 MiB
+aligned. The ADSP FastRPC node of the DTB for this SoC and revision
+points at it with those two VMIDs. sm8750 describes the same region and
+node upstream.
+
+The region stays reusable, as in the factory tree and on sm8750. It
+becomes the rpmsg device's CMA area. The driver allocates the heap from
+it at the first static-PD attach and assigns only those pages to the
+DSP VMs; Linux keeps only movable pages in the rest of the area.
+Fedora's later patch 0194 makes the region no-map, for a linux-next
+driver change that assigns the whole region at probe ("misc: fastrpc:
+Allocate entire reserved memory for Audio PD in probe"). This tree's
+driver does not have that change, so the region stays reusable until a
+pin bump brings it.
+
+The driver's channel remove frees the heap without assigning it back
+to HLOS (fastrpc_rpmsg_remove()). With a CMA area those pages go back
+to Linux's allocator while the DSP VMs still own them. That is a driver
+issue, and only an ADSP stop or restart reaches it.
+
+Same change as the Fedora iceland port's patch 0170 (mzak).
+
+Built (the board DTB, dtc); not yet run on hardware.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/qcom/kaanapali-oneplus-iceland.dts    | 23 +++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+index 5a50e2962e96..22183135ff72 100644
+--- a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
++++ b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+@@ -261,6 +261,21 @@ llcc_lpi_mem: llcc-lpi@ff800000 {
+ 			no-map;
+ 		};
+ 
++		/*
++		 * The ADSP FastRPC remote heap: the factory tree's adsp_heap_region
++		 * (12 MiB, 4 MiB aligned, below 4 GiB), reusable as there. It is the
++		 * CMA area of the ADSP FastRPC channel: the driver takes the audio
++		 * PD's heap from it and assigns that memory to the LPASS and ADSP
++		 * heap VMs, and Linux keeps only movable pages in the rest.
++		 */
++		adsp_rpc_remote_heap_mem: adsp-rpc-remote-heap {
++			compatible = "shared-dma-pool";
++			alloc-ranges = <0x0 0x00000000 0x0 0xffffffff>;
++			alignment = <0x0 0x400000>;
++			size = <0x0 0xc00000>;
++			reusable;
++		};
++
+ 		/*
+ 		 * The pstore backend: the last 3 MB of this unit's DRAM (the
+ 		 * bootloader's memory node ends at 0xb_0000_0000), kept out of
+@@ -1563,6 +1578,14 @@ &remoteproc_adsp {
+ 			"qcom/kaanapali/iceland/adsp_dtb.mbn";
+ 
+ 	status = "okay";
++
++	glink-edge {
++		fastrpc {
++			memory-region = <&adsp_rpc_remote_heap_mem>;
++			qcom,vmids = <QCOM_SCM_VMID_LPASS
++				      QCOM_SCM_VMID_ADSP_HEAP>;
++		};
++	};
+ };
+ 
+ &remoteproc_cdsp {
+-- 
+2.53.0
+

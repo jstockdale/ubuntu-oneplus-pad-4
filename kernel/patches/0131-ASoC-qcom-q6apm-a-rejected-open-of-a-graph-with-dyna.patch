@@ -1,0 +1,103 @@
+From 2e539d4fc2104feba747414280c72a5423f46214 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Mon, 9 Nov 2026 23:04:18 -0800
+Subject: [PATCH] ASoC: qcom: q6apm: a rejected open of a graph with dynamic
+ modules is not fatal
+
+Since commit 7c8cc30d7fc4 ("ASoC: qcom: hostless modem voice through
+q6apm") a failed APM_CMD_GRAPH_OPEN marks the APM's topology uncertain
+until the DSP restarts: every later graph open, map and unmap fails
+with -EUCLEAN, so one graph the DSP cannot open stops every stream on
+the card.
+
+A graph holding a module registered from the topology for dynamic
+loading (amdb_registered) is opened with that module loaded on demand,
+and the open fails in the DSP when the shared object cannot be fetched
+or initialised: a missing file, a file service that is not running, a
+module that refuses its configuration. The APM undoes a rejected open:
+in the AudioReach engine's error handler it destroys the containers it
+created and closes the sub-graphs the command opened
+(fwk/spf/apm/ext/err_hdlr/src/apm_err_hdlr_utils.c,
+apm_cmd_graph_open_err_hdlr_sequencer()).
+
+When the DSP itself answers such a graph's open with an error status,
+log it and leave the topology as it was; the stream fails and every
+other graph stays usable. A timeout or a transport failure, and any
+failure of a graph without dynamically loaded modules, still marks the
+topology uncertain, as before.
+
+Topologies without AMDB registration blobs are not affected. That the
+vendor's firmware undoes a rejected open as the open-source engine does
+is inferred, not tested.
+
+Compile-tested only (arm64, LLVM, W=1); not yet run on hardware.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/qcom/qdsp6/q6apm.c | 34 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index 3b2d72270b9c..05a45101309c 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -157,10 +157,27 @@ int q6apm_module_params(struct q6apm *apm, u32 iid, u32 opcode, const void *para
+ 	return ret;
+ }
+ 
++/* A module of the graph is registered with the AMDB from the topology */
++static bool audioreach_graph_has_dynamic_module(const struct audioreach_graph_info *info)
++{
++	const struct audioreach_container *container;
++	const struct audioreach_module *module;
++	const struct audioreach_sub_graph *sg;
++
++	list_for_each_entry(sg, &info->sg_list, node)
++		list_for_each_entry(container, &sg->container_list, node)
++			list_for_each_entry(module, &container->modules_list, node)
++				if (module->amdb_registered)
++					return true;
++
++	return false;
++}
++
+ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, uint32_t graph_id)
+ {
+ 	struct audioreach_graph_info *info;
+ 	struct audioreach_graph *graph;
++	u32 dsp_status;
+ 	int id;
+ 
+ 	guard(mutex)(&apm->graph_lock);
+@@ -214,12 +231,25 @@ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, ui
+ 
+ 	kref_init(&graph->refcount);
+ 
+-	id = q6apm_send_cmd_sync(apm, graph->graph, 0);
++	id = q6apm_send_cmd_sync_status(apm, graph->graph, 0, &dsp_status);
+ 	if (id) {
++		/*
++		 * The APM undoes an open it rejects. A graph that loads modules at
++		 * its open fails there when the module cannot be loaded, which
++		 * leaves nothing behind: the other graphs stay usable. Any other
++		 * failure, and every timeout, leaves the DSP's state unknown.
++		 */
++		bool undone = dsp_status && audioreach_graph_has_dynamic_module(info);
++
+ 		dev_err(apm->dev, "graph %d: APM_CMD_GRAPH_OPEN failed (%d)\n",
+ 			graph_id, id);
++		if (undone)
++			dev_warn(apm->dev,
++				 "graph %d: rejected by the DSP (0x%x), it holds dynamically loaded modules; other graphs stay usable\n",
++				 graph_id, dsp_status);
+ 		mutex_lock(&apm->lock);
+-		WRITE_ONCE(apm->topology_uncertain, true);
++		if (!undone)
++			WRITE_ONCE(apm->topology_uncertain, true);
+ 		idr_remove(&apm->graph_idr, graph_id);
+ 		mutex_unlock(&apm->lock);
+ 		kfree(graph->graph);
+-- 
+2.53.0
+

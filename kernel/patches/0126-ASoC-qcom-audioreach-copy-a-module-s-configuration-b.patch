@@ -1,0 +1,160 @@
+From 49a5b47d781d8db8ec450f3976bf5867dd659a89 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Mon, 9 Nov 2026 22:48:57 -0800
+Subject: [PATCH] ASoC: qcom: audioreach: copy a module's configuration blob by
+ its byte size
+
+audioreach_get_module_priv_data() sizes the copy of a widget's
+configuration blob (SND_SOC_AR_TPLG_MODULE_CFG_TYPE) with
+kzalloc_flex(*pdata, data, size) and struct_size(pdata, data, size).
+data[] is an array of __le32, so both count size elements: the blob is
+16 + size bytes in the topology (audioreach_set_module_config() sends
+size bytes of data[]), but 16 + 4 * size bytes are allocated and copied
+out of the topology file, 3 * size bytes past the end of the blob. A
+16 KiB blob near the end of the file reads 48 KiB beyond it.
+
+The walk over the vendor arrays trusts every size it reads: a zero size
+loops forever and a size past the end of the private data reads beyond
+it. The ERR_PTR() it returns on allocation failure is stored in
+mod->data unchecked (dereferenced at prepare, passed to kfree() at
+unload), and a MODULE_ID_SMECNS_V2 widget without a blob dereferences
+NULL in audioreach_set_module_config().
+
+Bound every array by the private data that holds it, copy exactly the
+blob's 16-byte header and its size bytes of payload, reject a malformed
+blob at load with an error naming the widget, and send nothing for a
+module that has no blob. The UAPI comment now says what the size field
+has always meant to the code that sends it: the bytes of data[], the
+header excluded.
+
+Topologies without configuration blobs are not affected.
+
+Compile-tested only (arm64, LLVM, W=1); not yet run on hardware.
+
+Fixes: c7ed4c2debfd ("ASoC: qcom: audioreach: add support for static calibration")
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/uapi/sound/snd_ar_tokens.h |  2 +-
+ sound/soc/qcom/qdsp6/audioreach.c  |  7 ++++-
+ sound/soc/qcom/qdsp6/topology.c    | 46 +++++++++++++++++++++++-------
+ 3 files changed, 43 insertions(+), 12 deletions(-)
+
+diff --git a/include/uapi/sound/snd_ar_tokens.h b/include/uapi/sound/snd_ar_tokens.h
+index cf8ab6b85e34..e8e36243161e 100644
+--- a/include/uapi/sound/snd_ar_tokens.h
++++ b/include/uapi/sound/snd_ar_tokens.h
+@@ -335,7 +335,7 @@ enum ar_event_types {
+ 
+ #define SND_SOC_AR_TPLG_MODULE_CFG_TYPE 0x01001006
+ struct audioreach_module_priv_data {
+-	__le32 size;	/* size in bytes of the array, including all elements */
++	__le32 size;	/* size in bytes of data[], this header excluded */
+ 	__le32 type;	/* SND_SOC_AR_TPLG_MODULE_CFG_TYPE */
+ 	__le32 priv[2];	/* Private data for future expansion */
+ 	__le32 data[0];	/* config data */
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index 39d3631cc04a..ec351cec7534 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -1173,9 +1173,14 @@ static int audioreach_set_module_config(struct q6apm_graph *graph,
+ 					const struct audioreach_module *module,
+ 					const struct audioreach_module_config *cfg)
+ {
+-	int size = le32_to_cpu(module->data->size);
++	int size;
+ 	void *p;
+ 
++	if (!module->data)
++		return 0;
++
++	size = le32_to_cpu(module->data->size);
++
+ 	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(size, APM_CMD_SET_CFG, 0);
+ 	if (IS_ERR(pkt))
+ 		return PTR_ERR(pkt);
+diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
+index 7a931fb798f3..dfb8b65e8350 100644
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -305,29 +305,47 @@ audioreach_get_module_array(const struct snd_soc_tplg_private *private)
+ 	return NULL;
+ }
+ 
++/*
++ * The private data of a module widget is a sequence of vendor arrays. A tuple
++ * array's size covers the whole array, its header included. The size of a
++ * configuration blob (SND_SOC_AR_TPLG_MODULE_CFG_TYPE) is the byte count of the
++ * payload that follows its 16-byte header (struct audioreach_module_priv_data),
++ * which audioreach_set_module_config() sends as it is.
++ */
+ static struct audioreach_module_priv_data *
+ audioreach_get_module_priv_data(const struct snd_soc_tplg_private *private)
+ {
+-	int sz;
++	const size_t hdr_size = sizeof(struct audioreach_module_priv_data);
++	u32 priv_size = le32_to_cpu(private->size);
++	u32 sz = 0;
+ 
+-	for (sz = 0; sz < le32_to_cpu(private->size); ) {
++	while (sz < priv_size) {
+ 		const struct snd_soc_tplg_vendor_array *mod_array;
++		u32 left = priv_size - sz;
++		u32 size;
+ 
+-		mod_array = (struct snd_soc_tplg_vendor_array *)((u8 *)private->array + sz);
++		if (left < sizeof(*mod_array))
++			return ERR_PTR(-EINVAL);
++
++		mod_array = (const void *)((const u8 *)private->array + sz);
++		size = le32_to_cpu(mod_array->size);
+ 		if (le32_to_cpu(mod_array->type) == SND_SOC_AR_TPLG_MODULE_CFG_TYPE) {
+ 			struct audioreach_module_priv_data *pdata;
+ 
+-			pdata = kzalloc_flex(*pdata, data,
+-					     le32_to_cpu(mod_array->size));
++			if (left < hdr_size || size > left - hdr_size)
++				return ERR_PTR(-EINVAL);
++
++			pdata = kmemdup(mod_array, hdr_size + size, GFP_KERNEL);
+ 			if (!pdata)
+ 				return ERR_PTR(-ENOMEM);
+ 
+-			memcpy(pdata, ((u8 *)private->data + sz), struct_size(pdata, data,
+-						le32_to_cpu(mod_array->size)));
+ 			return pdata;
+ 		}
+ 
+-		sz = sz + le32_to_cpu(mod_array->size);
++		if (size < sizeof(*mod_array) || size > left)
++			return ERR_PTR(-EINVAL);
++
++		sz += size;
+ 	}
+ 
+ 	return NULL;
+@@ -610,11 +628,19 @@ static int audioreach_widget_load_module_common(struct snd_soc_component *compon
+ 	if (IS_ERR_OR_NULL(mod))
+ 		return mod ? PTR_ERR(mod) : -ENODEV;
+ 
+-	mod->data = audioreach_get_module_priv_data(&tplg_w->priv);
+-
+ 	dobj = &w->dobj;
+ 	dobj->private = mod;
+ 
++	mod->data = audioreach_get_module_priv_data(&tplg_w->priv);
++	if (IS_ERR(mod->data)) {
++		int ret = PTR_ERR(mod->data);
++
++		mod->data = NULL;
++		dev_err(component->dev, "%s: invalid module configuration data (%d)\n",
++			w->name, ret);
++		return ret;
++	}
++
+ 	return 0;
+ }
+ 
+-- 
+2.53.0
+

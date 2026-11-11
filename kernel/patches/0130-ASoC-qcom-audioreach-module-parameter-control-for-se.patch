@@ -1,0 +1,413 @@
+From eda23b9a2acc0f8b37e27f0010d0c09a5cfff9a5 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Mon, 9 Nov 2026 23:03:40 -0800
+Subject: [PATCH] ASoC: qcom: audioreach: module parameter control for set and
+ get
+
+A processing module with run-time state needs its parameters set and
+read while it runs: a speaker protection module takes the per-unit
+voice coil resistance at every start and reports its estimates back.
+Qualcomm's stack does it with opaque set and get of [instance,
+parameter, size, value] records (the setParam and getParam controls of
+its mixer plugin); the driver has APM_CMD_GET_CFG and
+APM_CMD_RSP_GET_CFG defined but no way to send a parameter from
+userspace or read one back.
+
+Add a topology control type, SND_SOC_AR_TPLG_MODULE_PARAM_CTL (258): a
+TLV bytes control whose private data names one module instance. Its
+TLV container is [opcode][length][parameter list]. Writing
+APM_CMD_SET_CFG sends the list with APM_CMD_SET_CFG; writing
+APM_CMD_GET_CFG sends it with APM_CMD_GET_CFG and keeps the reply,
+which the next read returns as APM_CMD_RSP_GET_CFG with its status
+word and the parameter list. Every parameter must address the control's
+own instance (audioreach_check_param_list()), and the instance must be
+in a graph that is open, else -ENODEV; the graph is held for the
+command.
+
+The reply is matched to its query by the GPR token and copied in the
+APM callback under a spinlock, so a reply that arrives after the
+command timed out lands nowhere; queries are serialized.
+
+Topologies without such a control are not affected.
+
+Compile-tested only (arm64, LLVM, W=1); the control's put and get were
+exercised on the host with the functions copied verbatim. Not yet run
+on hardware.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/uapi/sound/snd_ar_tokens.h |  16 ++++
+ sound/soc/qcom/qdsp6/q6apm.c       |  97 ++++++++++++++++++++
+ sound/soc/qcom/qdsp6/q6apm.h       |  10 +++
+ sound/soc/qcom/qdsp6/topology.c    | 139 +++++++++++++++++++++++++++++
+ 4 files changed, 262 insertions(+)
+
+diff --git a/include/uapi/sound/snd_ar_tokens.h b/include/uapi/sound/snd_ar_tokens.h
+index 6bbeb1ce0f53..032529e08920 100644
+--- a/include/uapi/sound/snd_ar_tokens.h
++++ b/include/uapi/sound/snd_ar_tokens.h
+@@ -57,6 +57,22 @@ enum ar_event_types {
+  */
+ #define SND_SOC_AR_TPLG_FE_BE_GRAPH_CTL_MIX	256
+ #define SND_SOC_AR_TPLG_VOL_CTL			257
++/*
++ * Module parameter control: a TLV bytes control (ops and extops get/put 258,
++ * info "bytes", access tlv_read tlv_write tlv_callback) whose private data
++ * gives AR_TKN_U32_MODULE_INSTANCE_ID, the module instance it reaches while a
++ * graph holding the module is open. The TLV container is
++ * [u32 opcode][u32 length][length bytes]:
++ *  write 0x01001006 (APM_CMD_SET_CFG) + parameter list: set the parameters;
++ *  write 0x01001007 (APM_CMD_GET_CFG) + parameter list, each param_size the
++ *	room for its value: query them, the reply kept for the next read;
++ *  read: 0x02001000 (APM_CMD_RSP_GET_CFG) + [u32 status][parameter list] of
++ *	the last query, opcode and length 0 when there is none.
++ * A parameter list is the in-band APM layout: per parameter the instance ID,
++ * parameter ID, size and error code words, size bytes of value (a multiple of
++ * 4), padding to 8 bytes. Every parameter must address the control's module.
++ */
++#define SND_SOC_AR_TPLG_MODULE_PARAM_CTL	258
+ 
+ /*
+  * %AR_TKN_U32_SUB_GRAPH_INSTANCE_ID:		Sub Graph Instance Id
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index 65fdc9f1f5f0..3b2d72270b9c 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -83,6 +83,80 @@ int q6apm_amdb_register_modules(struct q6apm *apm, const void *payload, size_t l
+ 	return ret;
+ }
+ 
++static void q6apm_put_audioreach_graph(struct kref *ref);
++
++/*
++ * Set (APM_CMD_SET_CFG) or query (APM_CMD_GET_CFG) parameters of module
++ * instance @iid in-band, while a graph holding it is open: @params is a
++ * parameter list of that instance, checked by the caller. A query's reply,
++ * the APM_CMD_RSP_GET_CFG payload (status word and parameter list), is copied
++ * to @rsp, at most @rsp_cap bytes. Returns the reply's length for a query, 0
++ * for a set, -ENODEV when no open graph holds the module.
++ */
++int q6apm_module_params(struct q6apm *apm, u32 iid, u32 opcode, const void *params,
++			size_t len, void *rsp, size_t rsp_cap)
++{
++	const bool get = opcode == APM_CMD_GET_CFG;
++	struct audioreach_graph *graph = NULL;
++	struct audioreach_module *mod;
++	struct gpr_pkt *pkt;
++	unsigned long flags;
++	u32 token = 0;
++	int ret;
++
++	if ((opcode != APM_CMD_SET_CFG && !get) || (get && (!rsp || !rsp_cap)))
++		return -EINVAL;
++
++	mutex_lock(&apm->lock);
++	mod = idr_find(&apm->modules_idr, iid);
++	if (mod && mod->container && mod->container->sub_graph &&
++	    mod->container->sub_graph->info) {
++		graph = idr_find(&apm->graph_idr, mod->container->sub_graph->info->id);
++		if (graph && !kref_get_unless_zero(&graph->refcount))
++			graph = NULL;
++	}
++	mutex_unlock(&apm->lock);
++
++	if (!graph)
++		return -ENODEV;
++
++	if (READ_ONCE(apm->topology_uncertain)) {
++		ret = -EUCLEAN;
++		goto put;
++	}
++
++	if (get) {
++		mutex_lock(&apm->get_cfg_mutex);
++		spin_lock_irqsave(&apm->get_cfg_lock, flags);
++		token = ++apm->get_cfg_token;
++		apm->get_cfg_buf = rsp;
++		apm->get_cfg_cap = rsp_cap;
++		apm->get_cfg_len = 0;
++		spin_unlock_irqrestore(&apm->get_cfg_lock, flags);
++	}
++
++	pkt = audioreach_alloc_apm_cmd_pkt(len, opcode, token);
++	if (IS_ERR(pkt)) {
++		ret = PTR_ERR(pkt);
++	} else {
++		memcpy((void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE, params, len);
++		ret = q6apm_send_cmd_sync(apm, pkt, get ? APM_CMD_RSP_GET_CFG : 0);
++		kfree(pkt);
++	}
++
++	if (get) {
++		spin_lock_irqsave(&apm->get_cfg_lock, flags);
++		apm->get_cfg_buf = NULL;
++		if (!ret)
++			ret = apm->get_cfg_len ? apm->get_cfg_len : -EPROTO;
++		spin_unlock_irqrestore(&apm->get_cfg_lock, flags);
++		mutex_unlock(&apm->get_cfg_mutex);
++	}
++put:
++	kref_put(&graph->refcount, q6apm_put_audioreach_graph);
++	return ret;
++}
++
+ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, uint32_t graph_id)
+ {
+ 	struct audioreach_graph_info *info;
+@@ -984,6 +1058,8 @@ static int apm_probe(gpr_device_t *gdev)
+ 
+ 	mutex_init(&apm->lock);
+ 	mutex_init(&apm->graph_lock);
++	mutex_init(&apm->get_cfg_mutex);
++	spin_lock_init(&apm->get_cfg_lock);
+ 	apm->dev = dev;
+ 	apm->gdev = gdev;
+ 	init_waitqueue_head(&apm->wait);
+@@ -1071,6 +1147,7 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ 		case APM_CMD_SET_CFG:
+ 		case APM_CMD_REGISTER_CFG:
+ 		case APM_CMD_DEREGISTER_CFG:
++		case APM_CMD_GET_CFG:
+ 		case AMDB_CMD_REGISTER_MODULES:
+ 			apm->result.opcode = result->opcode;
+ 			apm->result.status = result->status;
+@@ -1101,6 +1178,26 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ 			break;
+ 		}
+ 		break;
++	case APM_CMD_RSP_GET_CFG: {
++		unsigned long flags;
++		bool mine = false;
++
++		if (!data->payload || data->payload_size < (int)sizeof(u32))
++			break;
++		/* Only the reply to the query in flight, into its buffer */
++		spin_lock_irqsave(&apm->get_cfg_lock, flags);
++		if (apm->get_cfg_buf && hdr->token == apm->get_cfg_token) {
++			apm->get_cfg_len = min_t(size_t, data->payload_size, apm->get_cfg_cap);
++			memcpy(apm->get_cfg_buf, data->payload, apm->get_cfg_len);
++			apm->result.opcode = hdr->opcode;
++			apm->result.status = *(const u32 *)data->payload;
++			mine = true;
++		}
++		spin_unlock_irqrestore(&apm->get_cfg_lock, flags);
++		if (mine)
++			wake_up(&apm->wait);
++		break;
++	}
+ 	case APM_CMD_RSP_SHARED_MEM_MAP_REGIONS:
+ 		if (!data->payload || data->payload_size < (int)sizeof(*rsp))
+ 			break;
+diff --git a/sound/soc/qcom/qdsp6/q6apm.h b/sound/soc/qcom/qdsp6/q6apm.h
+index 20f56657f9ed..2ad93142389c 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.h
++++ b/sound/soc/qcom/qdsp6/q6apm.h
+@@ -71,6 +71,14 @@ struct q6apm {
+ 	struct idr modules_idr;
+ 	const void *hostless_owner; /* Protected by graph_lock. */
+ 	bool topology_uncertain; /* Sticky until APM reinitialization after a DSP failure. */
++
++	/* One module parameter query (APM_CMD_GET_CFG) at a time */
++	struct mutex get_cfg_mutex;
++	spinlock_t get_cfg_lock;	/* the reply buffer against the GPR callback */
++	void *get_cfg_buf;
++	size_t get_cfg_cap;
++	size_t get_cfg_len;
++	u32 get_cfg_token;
+ };
+ 
+ struct audio_buffer {
+@@ -158,6 +166,8 @@ struct audioreach_module *q6apm_find_module_by_mid(struct q6apm_graph *graph,
+ 						    uint32_t mid);
+ bool q6apm_is_adsp_ready(void);
+ int q6apm_amdb_register_modules(struct q6apm *apm, const void *payload, size_t len);
++int q6apm_module_params(struct q6apm *apm, u32 iid, u32 opcode, const void *params,
++			size_t len, void *rsp, size_t rsp_cap);
+ 
+ int q6apm_enable_compress_module(struct device *dev, struct q6apm_graph *graph, bool en);
+ int q6apm_remove_initial_silence(struct device *dev, struct q6apm_graph *graph, uint32_t samples);
+diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
+index 07abe6f68ffd..9115bf8bdc3b 100644
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -23,6 +23,10 @@ struct snd_ar_control {
+ 	struct snd_soc_dapm_widget *w;
+ 	struct list_head node;
+ 	struct snd_soc_component *scomp;
++	/* Module parameter control: the reply to the last query */
++	struct mutex param_lock;
++	void *param_rsp;
++	size_t param_rsp_len;
+ };
+ 
+ static struct audioreach_graph_info *audioreach_tplg_alloc_graph_info(struct q6apm *apm,
+@@ -1627,6 +1631,122 @@ static int audioreach_control_load_mix(struct snd_soc_component *scomp,
+ 	return 0;
+ }
+ 
++/*
++ * Module parameter control, SND_SOC_AR_TPLG_MODULE_PARAM_CTL (the TLV container
++ * is described with the ID): set or query the parameters of one module
++ * instance while a graph holding it is open.
++ */
++static int audioreach_module_param_put(struct snd_kcontrol *kcontrol,
++				       const unsigned int __user *bytes, unsigned int size)
++{
++	struct soc_bytes_ext *sbe = (struct soc_bytes_ext *)kcontrol->private_value;
++	struct snd_ar_control *scontrol = sbe->dobj.private;
++	struct q6apm *apm = dev_get_drvdata(scontrol->scomp->dev);
++	const size_t max = AR_INBAND_PKT_MAX_SIZE - GPR_HDR_SIZE - APM_CMD_HDR_SIZE;
++	void *params, *rsp = NULL;
++	struct snd_ctl_tlv tlv;
++	size_t rsp_cap = 0;
++	int ret;
++
++	if (size < sizeof(tlv))
++		return -EINVAL;
++	if (copy_from_user(&tlv, bytes, sizeof(tlv)))
++		return -EFAULT;
++	if (tlv.numid != APM_CMD_SET_CFG && tlv.numid != APM_CMD_GET_CFG)
++		return -EINVAL;
++	if (tlv.length > size - sizeof(tlv) || tlv.length > max)
++		return -EINVAL;
++
++	params = memdup_user((const u8 __user *)bytes + sizeof(tlv), tlv.length);
++	if (IS_ERR(params))
++		return PTR_ERR(params);
++
++	ret = audioreach_check_param_list(params, tlv.length, scontrol->module_instance_id);
++	if (ret < 0)
++		goto out;
++
++	if (tlv.numid == APM_CMD_GET_CFG) {
++		rsp_cap = sizeof(u32) + tlv.length;
++		rsp = kzalloc(rsp_cap, GFP_KERNEL);
++		if (!rsp) {
++			ret = -ENOMEM;
++			goto out;
++		}
++	}
++
++	ret = q6apm_module_params(apm, scontrol->module_instance_id, tlv.numid, params,
++				  tlv.length, rsp, rsp_cap);
++	if (ret >= 0 && rsp) {
++		mutex_lock(&scontrol->param_lock);
++		kfree(scontrol->param_rsp);
++		scontrol->param_rsp = rsp;
++		scontrol->param_rsp_len = ret;
++		mutex_unlock(&scontrol->param_lock);
++		rsp = NULL;
++	}
++out:
++	kfree(rsp);
++	kfree(params);
++	return ret < 0 ? ret : 0;
++}
++
++static int audioreach_module_param_get(struct snd_kcontrol *kcontrol,
++				       unsigned int __user *bytes, unsigned int size)
++{
++	struct soc_bytes_ext *sbe = (struct soc_bytes_ext *)kcontrol->private_value;
++	struct snd_ar_control *scontrol = sbe->dobj.private;
++	struct snd_ctl_tlv tlv = { };
++	int ret = 0;
++
++	mutex_lock(&scontrol->param_lock);
++	if (scontrol->param_rsp) {
++		tlv.numid = APM_CMD_RSP_GET_CFG;
++		tlv.length = scontrol->param_rsp_len;
++	}
++
++	if (size < sizeof(tlv) + tlv.length)
++		ret = -ENOSPC;
++	else if (copy_to_user(bytes, &tlv, sizeof(tlv)) ||
++		 (tlv.length &&
++		  copy_to_user((u8 __user *)bytes + sizeof(tlv), scontrol->param_rsp, tlv.length)))
++		ret = -EFAULT;
++	mutex_unlock(&scontrol->param_lock);
++
++	return ret;
++}
++
++static int audioreach_control_load_module_param(struct snd_soc_component *scomp,
++						struct snd_ar_control *scontrol,
++						const struct snd_soc_tplg_ctl_hdr *hdr)
++{
++	const struct snd_soc_tplg_vendor_array *c_array;
++	const struct snd_soc_tplg_bytes_control *be;
++	u32 i, n;
++
++	if (le32_to_cpu(hdr->type) != SND_SOC_TPLG_TYPE_BYTES)
++		return -EINVAL;
++
++	be = container_of_const(hdr, struct snd_soc_tplg_bytes_control, hdr);
++	c_array = audioreach_get_module_array(&be->priv);
++	if (!c_array)
++		return -EINVAL;
++
++	n = le32_to_cpu(c_array->num_elems);
++	if (le32_to_cpu(c_array->size) < struct_size(c_array, value, n))
++		return -EINVAL;
++
++	for (i = 0; i < n; i++)
++		if (le32_to_cpu(c_array->value[i].token) == AR_TKN_U32_MODULE_INSTANCE_ID)
++			scontrol->module_instance_id = le32_to_cpu(c_array->value[i].value);
++
++	if (!scontrol->module_instance_id)
++		return -EINVAL;
++
++	mutex_init(&scontrol->param_lock);
++
++	return 0;
++}
++
+ static int audioreach_control_load(struct snd_soc_component *scomp, int index,
+ 				   struct snd_kcontrol_new *kc,
+ 				   struct snd_soc_tplg_ctl_hdr *hdr)
+@@ -1652,6 +1772,16 @@ static int audioreach_control_load(struct snd_soc_component *scomp, int index,
+ 		sm = (struct soc_mixer_control *)kc->private_value;
+ 		dobj = &sm->dobj;
+ 		break;
++	case SND_SOC_AR_TPLG_MODULE_PARAM_CTL:
++		ret = audioreach_control_load_module_param(scomp, scontrol, hdr);
++		if (ret) {
++			dev_err(scomp->dev, "%s: module parameter control without a module instance\n",
++				kc->name);
++			kfree(scontrol);
++			return ret;
++		}
++		dobj = &((struct soc_bytes_ext *)kc->private_value)->dobj;
++		break;
+ 	default:
+ 		dev_warn(scomp->dev, "control type not supported %d:%d:%d\n",
+ 			 hdr->ops.get, hdr->ops.put, hdr->ops.info);
+@@ -1668,6 +1798,8 @@ static int audioreach_control_unload(struct snd_soc_component *scomp,
+ {
+ 	struct snd_ar_control *scontrol = dobj->private;
+ 
++	if (scontrol)
++		kfree(scontrol->param_rsp);
+ 	kfree(scontrol);
+ 
+ 	return 0;
+@@ -1680,9 +1812,16 @@ static const struct snd_soc_tplg_kcontrol_ops audioreach_io_ops[] = {
+ 		audioreach_put_vol_ctrl_audio_mixer, snd_soc_info_volsw},
+ };
+ 
++static const struct snd_soc_tplg_bytes_ext_ops audioreach_bytes_ext_ops[] = {
++	{SND_SOC_AR_TPLG_MODULE_PARAM_CTL, audioreach_module_param_get,
++		audioreach_module_param_put},
++};
++
+ static const struct snd_soc_tplg_ops audioreach_tplg_ops = {
+ 	.io_ops = audioreach_io_ops,
+ 	.io_ops_count = ARRAY_SIZE(audioreach_io_ops),
++	.bytes_ext_ops = audioreach_bytes_ext_ops,
++	.bytes_ext_ops_count = ARRAY_SIZE(audioreach_bytes_ext_ops),
+ 
+ 	.control_load	= audioreach_control_load,
+ 	.control_unload	= audioreach_control_unload,
+-- 
+2.53.0
+

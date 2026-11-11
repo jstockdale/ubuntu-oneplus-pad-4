@@ -1,0 +1,460 @@
+From e1f35d405dcf5f3c8fc0e3ec8dd9f261de09b2f4 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Mon, 9 Nov 2026 22:55:02 -0800
+Subject: [PATCH] ASoC: qcom: audioreach: register dynamically loaded modules
+ from the topology
+
+A module that is not built into the DSP image must be registered with
+the DSP's Audio Module Data Base (AMDB) before a graph naming it can
+open: AMDB_CMD_REGISTER_MODULES (0x0100101E), sent to the AMDB service
+(AMDB_MODULE_INSTANCE_ID), gives the module ID, the shared object file
+name and the entry point tag. The AMDB loads the file at the first
+graph open that names the module, not at registration. On Qualcomm's
+own stack the graph service sends it at boot from the ACDB's MODM
+chunk; nothing in the kernel can.
+
+Let a module widget carry its registration in its private data, as a
+blob of the new type SND_SOC_AR_TPLG_AMDB_REG_TYPE (the opcode, as
+SND_SOC_AR_TPLG_MODULE_CFG_TYPE is APM_CMD_SET_CFG) whose payload is
+the AMDB_CMD_REGISTER_MODULES payload as the AMDB parses it. Check it
+at load (struct version 1, CAPI v3 records within the blob, non-empty
+names, one of them the widget's own module) and send it in-band from
+the APM's GPR port. A module the AMDB already holds (AR_EALREADY, the
+topology loaded again without a DSP restart) counts as registered. If
+the registration is rejected or not answered the module gets a
+tplg_error and no graph holding it is opened, so the DSP is never asked
+to open a graph it cannot load. Each registration that succeeds is
+logged once, with the widget and the module ID.
+
+Registration is not undone at unload. After a DSP restart (SSR or PDR)
+the APM's GPR device is removed and added again and the topology is
+loaded anew, which registers the modules again.
+
+audioreach_send_cmd_sync_status() reports the DSP's status code to the
+caller that needs it; audioreach_send_cmd_sync() is unchanged.
+
+Topologies without AMDB registration blobs are not affected. Whether
+the AMDB accepts the command in-band from the kernel's APM port, as its
+open-source command handler does, is untested on hardware.
+
+Compile-tested only (arm64, LLVM, W=1); the blob check was exercised on
+the host with the function copied verbatim, on a registration built
+from a vendor ACDB's MODM records. Not yet run on hardware.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/uapi/sound/snd_ar_tokens.h |   8 ++
+ sound/soc/qcom/qdsp6/audioreach.c  |  28 ++++++-
+ sound/soc/qcom/qdsp6/audioreach.h  |  47 +++++++++++
+ sound/soc/qcom/qdsp6/q6apm.c       |  42 ++++++++++
+ sound/soc/qcom/qdsp6/q6apm.h       |   1 +
+ sound/soc/qcom/qdsp6/topology.c    | 123 +++++++++++++++++++++++++++--
+ 6 files changed, 237 insertions(+), 12 deletions(-)
+
+diff --git a/include/uapi/sound/snd_ar_tokens.h b/include/uapi/sound/snd_ar_tokens.h
+index e8e36243161e..bee24bd2b10f 100644
+--- a/include/uapi/sound/snd_ar_tokens.h
++++ b/include/uapi/sound/snd_ar_tokens.h
+@@ -334,6 +334,14 @@ enum ar_event_types {
+ #define AR_AUDIO_IF_CLK_INVERTED		1
+ 
+ #define SND_SOC_AR_TPLG_MODULE_CFG_TYPE 0x01001006
++/*
++ * AMDB registration of a dynamically loaded module, in a module widget's
++ * private data with the same header: the payload of AMDB_CMD_REGISTER_MODULES
++ * (proc_domain, num_modules, struct_version = 1, then per module the 16-bit
++ * interface type 2 and version 3, module type, module ID, 16-bit file name and
++ * tag lengths, an error code word, the file name, the tag, padding to 4 bytes).
++ */
++#define SND_SOC_AR_TPLG_AMDB_REG_TYPE	0x0100101E
+ struct audioreach_module_priv_data {
+ 	__le32 size;	/* size in bytes of data[], this header excluded */
+ 	__le32 type;	/* SND_SOC_AR_TPLG_MODULE_CFG_TYPE */
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index 256918a11f0f..cde2f6067d71 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -849,15 +849,23 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
+ }
+ EXPORT_SYMBOL_GPL(audioreach_alloc_graph_pkt);
+ 
+-int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev,
+-			     struct gpr_ibasic_rsp_result_t *result, struct mutex *cmd_lock,
+-			     gpr_port_t *port, wait_queue_head_t *cmd_wait,
+-			     const struct gpr_pkt *pkt, uint32_t rsp_opcode)
++/*
++ * As audioreach_send_cmd_sync(), and when the DSP answers with an error (the
++ * call returns -EINVAL) its status code is stored in @dsp_status, 0 otherwise.
++ */
++int audioreach_send_cmd_sync_status(struct device *dev, gpr_device_t *gdev,
++				    struct gpr_ibasic_rsp_result_t *result, struct mutex *cmd_lock,
++				    gpr_port_t *port, wait_queue_head_t *cmd_wait,
++				    const struct gpr_pkt *pkt, u32 rsp_opcode,
++				    u32 *dsp_status)
+ {
+ 
+ 	const struct gpr_hdr *hdr = &pkt->hdr;
+ 	int rc;
+ 
++	if (dsp_status)
++		*dsp_status = 0;
++
+ 	mutex_lock(cmd_lock);
+ 	result->opcode = 0;
+ 	result->status = 0;
+@@ -883,6 +891,8 @@ int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev,
+ 		rc = -ETIMEDOUT;
+ 	} else if (result->status > 0) {
+ 		dev_err(dev, "DSP returned error[%x] %x\n", hdr->opcode, result->status);
++		if (dsp_status)
++			*dsp_status = result->status;
+ 		rc = -EINVAL;
+ 	} else {
+ 		/* DSP successfully finished the command */
+@@ -893,6 +903,16 @@ int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev,
+ 	mutex_unlock(cmd_lock);
+ 	return rc;
+ }
++EXPORT_SYMBOL_GPL(audioreach_send_cmd_sync_status);
++
++int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev,
++			     struct gpr_ibasic_rsp_result_t *result, struct mutex *cmd_lock,
++			     gpr_port_t *port, wait_queue_head_t *cmd_wait,
++			     const struct gpr_pkt *pkt, uint32_t rsp_opcode)
++{
++	return audioreach_send_cmd_sync_status(dev, gdev, result, cmd_lock, port, cmd_wait,
++					       pkt, rsp_opcode, NULL);
++}
+ EXPORT_SYMBOL_GPL(audioreach_send_cmd_sync);
+ 
+ int audioreach_graph_send_cmd_sync(struct q6apm_graph *graph, const struct gpr_pkt *pkt,
+diff --git a/sound/soc/qcom/qdsp6/audioreach.h b/sound/soc/qcom/qdsp6/audioreach.h
+index c36dca6ee748..d9b3b26e504b 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.h
++++ b/sound/soc/qcom/qdsp6/audioreach.h
+@@ -44,6 +44,46 @@ struct q6apm_graph;
+ #define APM_CMD_GET_SPF_STATE		0x01001021
+ #define APM_CMD_RSP_GET_SPF_STATE	0x02001007
+ 
++/* Audio Module Data Base (AMDB) service, at AMDB_MODULE_INSTANCE_ID */
++#define AMDB_CMD_REGISTER_MODULES	0x0100101E
++#define AMDB_MODULE_REG_STRUCT_V1	1
++#define AMDB_INTERFACE_TYPE_CAPI	2
++#define AMDB_INTERFACE_VERSION_CAPI_V3	3
++
++/**
++ * struct amdb_module_registration - AMDB_CMD_REGISTER_MODULES payload header
++ * @proc_domain: processor domain the modules run in (APM_PROC_DOMAIN_ID_*)
++ * @num_modules: number of struct amdb_module_reg_info records that follow
++ * @struct_version: AMDB_MODULE_REG_STRUCT_V1
++ */
++struct amdb_module_registration {
++	u32 proc_domain;
++	u32 num_modules;
++	u32 struct_version;
++} __packed;
++
++/**
++ * struct amdb_module_reg_info - one CAPI v3 module of AMDB_CMD_REGISTER_MODULES
++ * @interface_type: AMDB_INTERFACE_TYPE_CAPI
++ * @interface_version: AMDB_INTERFACE_VERSION_CAPI_V3
++ * @module_type: AMDB module type (2: generic)
++ * @module_id: module ID the graphs name
++ * @file_name_len: bytes of shared object file name that follow
++ * @tag_len: bytes of entry point tag that follow the file name
++ * @error_code: written by the DSP for out-of-band payloads only
++ *
++ * Followed by the file name, the tag and padding to 4 bytes.
++ */
++struct amdb_module_reg_info {
++	u16 interface_type;
++	u16 interface_version;
++	u32 module_type;
++	u32 module_id;
++	u16 file_name_len;
++	u16 tag_len;
++	u32 error_code;
++} __packed;
++
+ #define APM_MODULE_INSTANCE_ID		0x00000001
+ #define PRM_MODULE_INSTANCE_ID		0x00000002
+ #define AMDB_MODULE_INSTANCE_ID		0x00000003
+@@ -1065,6 +1105,8 @@ struct audioreach_module {
+ 	struct audioreach_module_priv_data *data;
+ 	/* Non-zero when the topology data of the module was rejected: no graph holding it opens */
+ 	int tplg_error;
++	/* Registered with the DSP's AMDB from the topology: loaded at its graph's open */
++	bool amdb_registered;
+ };
+ 
+ struct audioreach_module_config {
+@@ -1108,6 +1150,11 @@ void audioreach_graph_free_buf(struct q6apm_graph *graph);
+ int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev, struct gpr_ibasic_rsp_result_t *result,
+ 			     struct mutex *cmd_lock, gpr_port_t *port, wait_queue_head_t *cmd_wait,
+ 			     const struct gpr_pkt *pkt, uint32_t rsp_opcode);
++int audioreach_send_cmd_sync_status(struct device *dev, gpr_device_t *gdev,
++				    struct gpr_ibasic_rsp_result_t *result, struct mutex *cmd_lock,
++				    gpr_port_t *port, wait_queue_head_t *cmd_wait,
++				    const struct gpr_pkt *pkt, u32 rsp_opcode,
++				    u32 *dsp_status);
+ int audioreach_graph_send_cmd_sync(struct q6apm_graph *graph, const struct gpr_pkt *pkt,
+ 				   uint32_t rsp_opcode);
+ int audioreach_voice_set_vsid(struct q6apm_graph *graph, u32 vsid);
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index 8f9dead46f1d..65fdc9f1f5f0 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -18,6 +18,7 @@
+ #include <sound/pcm.h>
+ #include "audioreach.h"
+ #include "q6apm.h"
++#include "q6dsp-errno.h"
+ 
+ /* Graph Management */
+ struct apm_graph_mgmt_cmd {
+@@ -42,6 +43,46 @@ int q6apm_send_cmd_sync(struct q6apm *apm, struct gpr_pkt *pkt,
+ 					NULL, &apm->wait, pkt, rsp_opcode);
+ }
+ 
++static int q6apm_send_cmd_sync_status(struct q6apm *apm, struct gpr_pkt *pkt,
++				      u32 rsp_opcode, u32 *dsp_status)
++{
++	gpr_device_t *gdev = apm->gdev;
++
++	/* Some ADSPs answer only the port the APM service is registered on */
++	pkt->hdr.src_port = gdev->svc.id;
++
++	return audioreach_send_cmd_sync_status(&gdev->dev, gdev, &apm->result, &apm->lock,
++					       NULL, &apm->wait, pkt, rsp_opcode, dsp_status);
++}
++
++/*
++ * Register dynamically loadable modules with the DSP's AMDB, in-band, from the
++ * APM's GPR port. @payload is an AMDB_CMD_REGISTER_MODULES payload, checked by
++ * the caller. A module the AMDB already holds (the topology loaded again
++ * without a DSP restart) counts as registered.
++ */
++int q6apm_amdb_register_modules(struct q6apm *apm, const void *payload, size_t len)
++{
++	u32 status;
++	int ret;
++
++	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_cmd_pkt(len,
++					AMDB_CMD_REGISTER_MODULES, 0, apm->gdev->svc.id,
++					AMDB_MODULE_INSTANCE_ID);
++	if (IS_ERR(pkt))
++		return PTR_ERR(pkt);
++
++	memcpy((void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE, payload, len);
++
++	ret = q6apm_send_cmd_sync_status(apm, pkt, 0, &status);
++	if (ret == -EINVAL && status == ADSP_EALREADY) {
++		dev_info(apm->dev, "AMDB: modules already registered\n");
++		ret = 0;
++	}
++
++	return ret;
++}
++
+ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, uint32_t graph_id)
+ {
+ 	struct audioreach_graph_info *info;
+@@ -1030,6 +1071,7 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ 		case APM_CMD_SET_CFG:
+ 		case APM_CMD_REGISTER_CFG:
+ 		case APM_CMD_DEREGISTER_CFG:
++		case AMDB_CMD_REGISTER_MODULES:
+ 			apm->result.opcode = result->opcode;
+ 			apm->result.status = result->status;
+ 			if (result->status)
+diff --git a/sound/soc/qcom/qdsp6/q6apm.h b/sound/soc/qcom/qdsp6/q6apm.h
+index 7b67f0e02768..20f56657f9ed 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.h
++++ b/sound/soc/qcom/qdsp6/q6apm.h
+@@ -157,6 +157,7 @@ int q6apm_send_cmd_sync(struct q6apm *apm, struct gpr_pkt *pkt,
+ struct audioreach_module *q6apm_find_module_by_mid(struct q6apm_graph *graph,
+ 						    uint32_t mid);
+ bool q6apm_is_adsp_ready(void);
++int q6apm_amdb_register_modules(struct q6apm *apm, const void *payload, size_t len);
+ 
+ int q6apm_enable_compress_module(struct device *dev, struct q6apm_graph *graph, bool en);
+ int q6apm_remove_initial_silence(struct device *dev, struct q6apm_graph *graph, uint32_t samples);
+diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
+index 195f18513929..c0fd6d7fba4b 100644
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -307,13 +307,19 @@ audioreach_get_module_array(const struct snd_soc_tplg_private *private)
+ 
+ /*
+  * The private data of a module widget is a sequence of vendor arrays. A tuple
+- * array's size covers the whole array, its header included. The size of a
+- * configuration blob (SND_SOC_AR_TPLG_MODULE_CFG_TYPE) is the byte count of the
+- * payload that follows its 16-byte header (struct audioreach_module_priv_data),
+- * which audioreach_set_module_config() sends as it is.
++ * array's size covers the whole array, its header included. An AudioReach blob
++ * (struct audioreach_module_priv_data: a configuration blob,
++ * SND_SOC_AR_TPLG_MODULE_CFG_TYPE, or an AMDB registration,
++ * SND_SOC_AR_TPLG_AMDB_REG_TYPE) gives the byte count of the payload that
++ * follows its 16-byte header, which is sent as it is.
+  */
++static bool audioreach_tplg_is_blob(u32 type)
++{
++	return type == SND_SOC_AR_TPLG_MODULE_CFG_TYPE || type == SND_SOC_AR_TPLG_AMDB_REG_TYPE;
++}
++
+ static struct audioreach_module_priv_data *
+-audioreach_get_module_priv_data(const struct snd_soc_tplg_private *private)
++audioreach_get_module_priv_data(const struct snd_soc_tplg_private *private, u32 type)
+ {
+ 	const size_t hdr_size = sizeof(struct audioreach_module_priv_data);
+ 	u32 priv_size = le32_to_cpu(private->size);
+@@ -322,19 +328,25 @@ audioreach_get_module_priv_data(const struct snd_soc_tplg_private *private)
+ 	while (sz < priv_size) {
+ 		const struct snd_soc_tplg_vendor_array *mod_array;
+ 		u32 left = priv_size - sz;
+-		u32 size;
++		u32 size, array_type;
+ 
+ 		if (left < sizeof(*mod_array))
+ 			return ERR_PTR(-EINVAL);
+ 
+ 		mod_array = (const void *)((const u8 *)private->array + sz);
+ 		size = le32_to_cpu(mod_array->size);
+-		if (le32_to_cpu(mod_array->type) == SND_SOC_AR_TPLG_MODULE_CFG_TYPE) {
++		array_type = le32_to_cpu(mod_array->type);
++		if (audioreach_tplg_is_blob(array_type)) {
+ 			struct audioreach_module_priv_data *pdata;
+ 
+ 			if (left < hdr_size || size > left - hdr_size)
+ 				return ERR_PTR(-EINVAL);
+ 
++			if (array_type != type) {
++				sz += hdr_size + size;
++				continue;
++			}
++
+ 			pdata = kmemdup(mod_array, hdr_size + size, GFP_KERNEL);
+ 			if (!pdata)
+ 				return ERR_PTR(-ENOMEM);
+@@ -351,6 +363,93 @@ audioreach_get_module_priv_data(const struct snd_soc_tplg_private *private)
+ 	return NULL;
+ }
+ 
++/*
++ * An AMDB registration blob is the payload of AMDB_CMD_REGISTER_MODULES as the
++ * AMDB parses it: struct amdb_module_registration, then num_modules records of
++ * struct amdb_module_reg_info, file name and tag (no terminating NUL needed),
++ * each record padded to 4 bytes but the last. Check it, and that it registers
++ * the widget's own module.
++ */
++static int audioreach_check_amdb_reg(const u8 *buf, size_t len, u32 module_id)
++{
++	const struct amdb_module_registration *reg = (const void *)buf;
++	size_t off = sizeof(*reg);
++	bool own = false;
++	u32 i;
++
++	if (len < sizeof(*reg) ||
++	    len > AR_INBAND_PKT_MAX_SIZE - GPR_HDR_SIZE - APM_CMD_HDR_SIZE)
++		return -EINVAL;
++
++	if (!reg->num_modules || reg->struct_version != AMDB_MODULE_REG_STRUCT_V1)
++		return -EINVAL;
++
++	for (i = 0; i < reg->num_modules; i++) {
++		const struct amdb_module_reg_info *info = (const void *)(buf + off);
++		size_t rec;
++
++		if (len - off < sizeof(*info))
++			return -EINVAL;
++
++		if (info->interface_type != AMDB_INTERFACE_TYPE_CAPI ||
++		    info->interface_version != AMDB_INTERFACE_VERSION_CAPI_V3 ||
++		    !info->file_name_len || !info->tag_len)
++			return -EINVAL;
++
++		rec = sizeof(*info) + info->file_name_len + info->tag_len;
++		if (rec > len - off)
++			return -EINVAL;
++
++		if (info->module_id == module_id)
++			own = true;
++
++		off += min(ALIGN(rec, 4), len - off);
++	}
++
++	return own ? 0 : -ENOENT;
++}
++
++/*
++ * Register the module's dynamically loaded implementation with the DSP's AMDB
++ * before any graph holding it opens. The AMDB loads the file at the first
++ * graph open that names the module, not now. Registration is not undone at
++ * unload; after a DSP restart the topology is loaded again and registers anew.
++ */
++static int audioreach_register_dynamic_module(struct q6apm *apm, struct audioreach_module *mod,
++					      const struct snd_soc_dapm_widget *w,
++					      const struct snd_soc_tplg_private *private)
++{
++	struct audioreach_module_priv_data *reg;
++	size_t len;
++	int ret;
++
++	reg = audioreach_get_module_priv_data(private, SND_SOC_AR_TPLG_AMDB_REG_TYPE);
++	if (IS_ERR_OR_NULL(reg))
++		return PTR_ERR_OR_ZERO(reg);
++
++	len = le32_to_cpu(reg->size);
++	ret = audioreach_check_amdb_reg((const u8 *)reg->data, len, mod->module_id);
++	if (ret) {
++		dev_err(apm->dev, "%s: AMDB registration data invalid for module 0x%08x (%d)\n",
++			w->name, mod->module_id, ret);
++		goto out;
++	}
++
++	ret = q6apm_amdb_register_modules(apm, reg->data, len);
++	if (ret) {
++		dev_err(apm->dev, "%s: AMDB registration of module 0x%08x failed (%d)\n",
++			w->name, mod->module_id, ret);
++		goto out;
++	}
++
++	mod->amdb_registered = true;
++	dev_info(apm->dev, "%s: module 0x%08x registered with the AMDB\n",
++		 w->name, mod->module_id);
++out:
++	kfree(reg);
++	return ret;
++}
++
+ static struct audioreach_sub_graph *audioreach_parse_sg_tokens(struct q6apm *apm,
+ 							       const struct snd_soc_tplg_private *private)
+ {
+@@ -631,7 +730,7 @@ static int audioreach_widget_load_module_common(struct snd_soc_component *compon
+ 	dobj = &w->dobj;
+ 	dobj->private = mod;
+ 
+-	mod->data = audioreach_get_module_priv_data(&tplg_w->priv);
++	mod->data = audioreach_get_module_priv_data(&tplg_w->priv, SND_SOC_AR_TPLG_MODULE_CFG_TYPE);
+ 	if (IS_ERR(mod->data)) {
+ 		int ret = PTR_ERR(mod->data);
+ 
+@@ -658,6 +757,14 @@ static int audioreach_widget_load_module_common(struct snd_soc_component *compon
+ 		}
+ 	}
+ 
++	if (!mod->tplg_error) {
++		/* An unregistered dynamic module would fail its graph's open in the DSP */
++		int ret = audioreach_register_dynamic_module(apm, mod, w, &tplg_w->priv);
++
++		if (ret)
++			mod->tplg_error = ret;
++	}
++
+ 	return 0;
+ }
+ 
+-- 
+2.53.0
+

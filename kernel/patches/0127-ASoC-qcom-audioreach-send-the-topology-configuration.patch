@@ -1,0 +1,284 @@
+From 0f6c920c0df18a7c87e13b766ca5450583370788 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Mon, 9 Nov 2026 22:51:51 -0800
+Subject: [PATCH] ASoC: qcom: audioreach: send the topology configuration of
+ any module
+
+A widget's configuration blob (SND_SOC_AR_TPLG_MODULE_CFG_TYPE) is
+parsed for every module but sent only for MODULE_ID_SMECNS_V2; every
+other module ignores it. Modules the driver knows nothing about, such
+as a vendor's dynamically loaded processing module, can only be
+configured this way.
+
+Send the blob of any module from audioreach_set_media_format(), after
+the driver's own configuration of the module. For SMECNS, which has
+none, nothing changes.
+
+The blob is sent in-band. The DSP receives GPR packets into fixed pools
+(100 x 512 and 4 x 4096 bytes in the AudioReach engine's example
+configuration, gpr/core/inc/gpr_api_i.h), and GPR transmits with
+rpmsg_trysend(), which on GLINK fails with -EBUSY rather than request a
+remote intent larger than the ones advertised, so one packet cannot
+carry a calibration set of several kilobytes. Split the blob into as
+few APM_CMD_SET_CFG packets of at most 4096 bytes as hold it, between
+parameters; a blob that fits in one packet is sent as one, as before.
+
+Check the blob at load: it must be a list of in-band parameters (header,
+4-byte multiple size, next parameter 8-byte aligned, the layout the APM
+walks), each addressing the widget's own module instance and small
+enough for one packet. A module whose blob is rejected keeps a
+tplg_error and no graph holding it is opened: a module never runs
+without the configuration its topology gives it. A failed send fails
+the stream's prepare, before the graph starts.
+
+Topologies without configuration blobs are not affected.
+
+Compile-tested only (arm64, LLVM, W=1); the parameter-list check and
+the split were exercised on the host with these functions copied
+verbatim. Not yet run on hardware.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sound/soc/qcom/qdsp6/audioreach.c | 121 ++++++++++++++++++++++++++----
+ sound/soc/qcom/qdsp6/audioreach.h |  11 +++
+ sound/soc/qcom/qdsp6/topology.c   |  17 +++++
+ 3 files changed, 135 insertions(+), 14 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index ec351cec7534..256918a11f0f 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -746,6 +746,12 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
+ 				APM_MOD_LIST_OBJ_PSIZE(mlobj, container->num_modules);
+ 
+ 			list_for_each_entry(module, &container->modules_list, node) {
++				if (module->tplg_error) {
++					dev_err(apm->dev,
++						"graph %d: module 0x%x has rejected topology data (%d)\n",
++						info->id, module->instance_id, module->tplg_error);
++					return ERR_PTR(module->tplg_error);
++				}
+ 				if (module->num_connections > AR_MAX_MOD_LINKS)
+ 					return ERR_PTR(-EINVAL);
+ 				if (num_connections > INT_MAX - module->num_connections)
+@@ -1169,29 +1175,115 @@ static int audioreach_gapless_set_media_format(struct q6apm_graph *graph,
+ 					 EARLY_EOS_DELAY_MS);
+ }
+ 
+-static int audioreach_set_module_config(struct q6apm_graph *graph,
+-					const struct audioreach_module *module,
+-					const struct audioreach_module_config *cfg)
++/*
++ * An in-band APM_CMD_SET_CFG or APM_CMD_GET_CFG payload is a list of
++ * parameters: a struct apm_module_param_data header and param_size bytes, the
++ * next parameter starting at the following 8-byte boundary (the APM walks it
++ * with ALIGN_8_BYTES(param_size)); the last one may end unpadded. Check that
++ * @buf is such a list, that every parameter addresses module instance @iid,
++ * has a 4-byte multiple size and fits in one in-band packet. Returns the
++ * number of parameters or -EINVAL / -E2BIG.
++ */
++int audioreach_check_param_list(const void *buf, size_t len, u32 iid)
+ {
+-	int size;
+-	void *p;
++	const size_t max = AR_INBAND_PKT_MAX_SIZE - GPR_HDR_SIZE - APM_CMD_HDR_SIZE;
++	const u8 *p = buf;
++	size_t off = 0;
++	int n = 0;
+ 
+-	if (!module->data)
+-		return 0;
++	if (!len)
++		return -EINVAL;
+ 
+-	size = le32_to_cpu(module->data->size);
++	while (off < len) {
++		const struct apm_module_param_data *param = (const void *)(p + off);
++		size_t left = len - off;
++		size_t size;
+ 
+-	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(size, APM_CMD_SET_CFG, 0);
++		if (left < APM_MODULE_PARAM_DATA_SIZE)
++			return -EINVAL;
++
++		size = param->param_size;
++		if (param->module_instance_id != iid || !IS_ALIGNED(size, 4) ||
++		    size > left - APM_MODULE_PARAM_DATA_SIZE)
++			return -EINVAL;
++
++		if (APM_MODULE_PARAM_DATA_SIZE + size > max)
++			return -E2BIG;
++
++		n++;
++		size = APM_MODULE_PARAM_DATA_SIZE + ALIGN(size, 8);
++		if (size >= left)
++			break;
++		off += size;
++	}
++
++	return n;
++}
++
++static int audioreach_send_module_params(struct q6apm_graph *graph, const u8 *params,
++					 size_t len)
++{
++	void *p;
++
++	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(len, APM_CMD_SET_CFG, 0);
+ 	if (IS_ERR(pkt))
+ 		return PTR_ERR(pkt);
+ 
+ 	p = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
+-
+-	memcpy(p, module->data->data, size);
++	memcpy(p, params, len);
+ 
+ 	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
+ }
+ 
++/*
++ * Send the module's configuration blob from the topology, checked at load by
++ * audioreach_check_param_list(), in as few APM_CMD_SET_CFG packets as fit the
++ * in-band limit, split between parameters. A blob that fits one packet goes
++ * out as one, as it always has.
++ */
++static int audioreach_set_module_config(struct q6apm_graph *graph,
++					const struct audioreach_module *module)
++{
++	const size_t max = AR_INBAND_PKT_MAX_SIZE - GPR_HDR_SIZE - APM_CMD_HDR_SIZE;
++	const u8 *data;
++	size_t len, off = 0;
++	int rc;
++
++	if (!module->data)
++		return 0;
++
++	data = (const u8 *)module->data->data;
++	len = le32_to_cpu(module->data->size);
++
++	while (off < len) {
++		size_t chunk = 0;
++
++		while (off + chunk < len) {
++			const struct apm_module_param_data *param;
++			size_t step;
++
++			param = (const void *)(data + off + chunk);
++			step = APM_MODULE_PARAM_DATA_SIZE + ALIGN(param->param_size, 8);
++
++			step = min(step, len - off - chunk);
++			if (chunk && chunk + step > max)
++				break;
++			chunk += step;
++		}
++
++		if (chunk > max)
++			return -E2BIG;
++
++		rc = audioreach_send_module_params(graph, data + off, chunk);
++		if (rc)
++			return rc;
++
++		off += chunk;
++	}
++
++	return 0;
++}
++
+ static int audioreach_mfc_set_media_format(struct q6apm_graph *graph,
+ 					   const struct audioreach_module *module,
+ 					   const struct audioreach_module_config *cfg)
+@@ -1906,9 +1998,6 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
+ 	case MODULE_ID_DISPLAY_PORT_SINK:
+ 		rc = audioreach_display_port_set_media_format(graph, module, cfg);
+ 		break;
+-	case  MODULE_ID_SMECNS_V2:
+-		rc = audioreach_set_module_config(graph, module, cfg);
+-		break;
+ 	case MODULE_ID_I2S_SOURCE:
+ 	case MODULE_ID_I2S_SINK:
+ 		rc = audioreach_i2s_set_media_format(graph, module, cfg);
+@@ -1960,6 +2049,10 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
+ 		rc = 0;
+ 	}
+ 
++	/* Then the module's configuration from the topology, if it has one */
++	if (!rc)
++		rc = audioreach_set_module_config(graph, module);
++
+ 	return rc;
+ }
+ EXPORT_SYMBOL_GPL(audioreach_set_media_format);
+diff --git a/sound/soc/qcom/qdsp6/audioreach.h b/sound/soc/qcom/qdsp6/audioreach.h
+index 271e5a56565a..c36dca6ee748 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.h
++++ b/sound/soc/qcom/qdsp6/audioreach.h
+@@ -434,6 +434,14 @@ struct apm_module_param_data  {
+ 
+ #define APM_MODULE_PARAM_DATA_SIZE	sizeof(struct apm_module_param_data)
+ 
++/*
++ * Largest GPR packet sent in-band, headers included. The DSP receives GPR
++ * packets into fixed pools (512 and 4096 bytes in the AudioReach engine's
++ * example configuration) and the GLINK transmit path does not wait for a
++ * larger intent, so a bigger parameter list is split between packets.
++ */
++#define AR_INBAND_PKT_MAX_SIZE		4096
++
+ struct apm_module_param_shared_data  {
+ 	uint32_t param_id;
+ 	uint32_t param_size;
+@@ -1055,6 +1063,8 @@ struct audioreach_module {
+ 	struct audioreach_container *container;
+ 	struct snd_soc_dapm_widget *widget;
+ 	struct audioreach_module_priv_data *data;
++	/* Non-zero when the topology data of the module was rejected: no graph holding it opens */
++	int tplg_error;
+ };
+ 
+ struct audioreach_module_config {
+@@ -1113,6 +1123,7 @@ int audioreach_gain_set_vol_ctrl(struct q6apm *apm,
+ int audioreach_send_u32_param(struct q6apm_graph *graph,
+ 			      const struct audioreach_module *module,
+ 			      uint32_t param_id, uint32_t param_val);
++int audioreach_check_param_list(const void *buf, size_t len, u32 iid);
+ int audioreach_compr_set_param(struct q6apm_graph *graph,
+ 			       const struct audioreach_module_config *mcfg);
+ int audioreach_setup_push_pull(struct q6apm_graph *graph, phys_addr_t bphys,
+diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
+index dfb8b65e8350..195f18513929 100644
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -636,11 +636,28 @@ static int audioreach_widget_load_module_common(struct snd_soc_component *compon
+ 		int ret = PTR_ERR(mod->data);
+ 
+ 		mod->data = NULL;
++		mod->tplg_error = ret;
+ 		dev_err(component->dev, "%s: invalid module configuration data (%d)\n",
+ 			w->name, ret);
+ 		return ret;
+ 	}
+ 
++	if (mod->data) {
++		int ret = audioreach_check_param_list(mod->data->data,
++						      le32_to_cpu(mod->data->size),
++						      mod->instance_id);
++
++		if (ret < 0) {
++			/* A module never runs without the configuration its topology gives it */
++			dev_err(component->dev,
++				"%s: configuration is not an in-band parameter list for instance 0x%x (%d), its graph will not open\n",
++				w->name, mod->instance_id, ret);
++			kfree(mod->data);
++			mod->data = NULL;
++			mod->tplg_error = ret;
++		}
++	}
++
+ 	return 0;
+ }
+ 
+-- 
+2.53.0
+
