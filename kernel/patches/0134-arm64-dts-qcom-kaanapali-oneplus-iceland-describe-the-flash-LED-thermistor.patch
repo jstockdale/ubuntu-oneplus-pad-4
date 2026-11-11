@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Tue, 10 Nov 2026 18:05:00 -0800
+Subject: [PATCH] arm64: dts: qcom: kaanapali-oneplus-iceland: describe the
+ flash LED thermistor
+
+Stock reads the rear flash's temperature through the PMK8850 ADC from
+pmh0101_flash_therm (PMH0101 channel 0x4a, AMUX1_GPIO_100K_PU),
+ratiometric with a 200 us settle time; its flash_temp thermal zone uses it.
+Describe it on the ADC with the board's (bus << 5 | SID) << 8 | channel
+encoding (PMH0101 is bus 0, SID 1), so the torch and the flash have a
+reading near the LED: the six charger thermistors the ADC already serves
+are far from it.
+
+Monitoring only: no thermal zone, since nothing in this tree would act on
+one. The same ADC serves the SuperVOOC charge pump's four thermistors,
+which still bind and read as before.
+
+Stock also lists pmh0101_cam_flash_therm (0x45, AMUX2_THM_100K_PU) with the
+same settings. On this unit that input reads open (raw code 0xffcd of
+0xffff, above 100 MOhm, -40.96 C at the table's end) while 0x4a reads
+70 kOhm (34 C), so it is left out until it is understood whether nothing is
+fitted there or the input needs a setup stock does elsewhere.
+
+[Ubuntu iceland port: on top of 0133. Values from this unit's stock DT
+(dtbo entry 6); Fedora's iceland port (0002-iceland/0032, mzak) adds the
+same 0x14a channel. Both channels were flown first (kernel #70,
+2026-11-10); this is the 0x14a-only result.]
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+index 14f9857358d3..3d7385dd7311 100644
+--- a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
++++ b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+@@ -1531,6 +1531,17 @@
+ 
+ 	status = "okay";
+ 
++	/*
++	 * The flash LED thermistor on PMH0101: SPMI bus 0, SID 1 (stock's pmh0101_flash_therm,
++	 * ratiometric, 200 us settle). Monitoring only: nothing in this tree acts on it.
++	 */
++	channel@14a {
++		reg = <0x14a>;
++		label = "flash_therm";
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++	};
++
+ 	/* Charger thermistors on PMIH0108: SPMI bus 1, SID 7 */
+ 	channel@2744 {
+ 		reg = <0x2744>;
+-- 
+2.53.0
+

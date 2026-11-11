@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Tue, 10 Nov 2026 16:00:00 -0800
+Subject: [PATCH] arm64: dts: qcom: kaanapali-oneplus-iceland: drop the unfitted
+ white flash LED
+
+The board's flash node follows stock's overlay and lists two dies, a warm
+one on channels 1 and 4 and a white one on channels 2 and 3. On this tablet
+only the warm die is fitted: with led-1 lit, the flash module's STATUS1
+reads 0x28, the per-channel fault bits of exactly channels 2 and 3, while
+led-0's channels stay clean at every current up to 500 mA; nothing lights,
+the battery current does not move, and the flash window holds one element.
+Keep led-0 only, so no LED device exists that can only drive a fault.
+
+[Ubuntu iceland port: on top of 0125 (Fedora 0031, mzak). Found in rung
+F-L1 on kernel #67, 2026-11-10; the compiled DTB differs from #67's by the
+seven led-1 properties alone. Owner decision: drop it (2026-11-10).]
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+index 16a0de605d3e..14f9857358d3 100644
+--- a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
++++ b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+@@ -1366,7 +1366,12 @@
+ &pmh0101_flash {
+ 	status = "okay";
+ 
+-	/* two dies, each on two channels (stock: 500 mA torch, 2 A flash, 1.28 s per die) */
++	/*
++	 * One die, the warm one, on channels 1 and 4 (stock: 500 mA torch, 2 A flash,
++	 * 1.28 s). Stock's overlay also lists a white die on channels 2 and 3, but on this
++	 * tablet nothing is fitted there: the module reports an open/short fault on both
++	 * channels as soon as they are enabled.
++	 */
+ 	led-0 {
+ 		function = LED_FUNCTION_FLASH;
+ 		function-enumerator = <0>;
+@@ -1376,16 +1381,6 @@
+ 		flash-max-microamp = <2000000>;
+ 		flash-max-timeout-us = <1280000>;
+ 	};
+-
+-	led-1 {
+-		function = LED_FUNCTION_FLASH;
+-		function-enumerator = <1>;
+-		color = <LED_COLOR_ID_WHITE>;
+-		led-sources = <2>, <3>;
+-		led-max-microamp = <500000>;
+-		flash-max-microamp = <2000000>;
+-		flash-max-timeout-us = <1280000>;
+-	};
+ };
+ 
+ &pmh0101_gpios {
+-- 
+2.53.0
+
