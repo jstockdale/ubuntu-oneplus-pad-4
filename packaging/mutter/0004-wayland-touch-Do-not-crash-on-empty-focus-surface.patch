@@ -1,0 +1,39 @@
+From: Alessandro Astone <alessandro.astone@canonical.com>
+Date: Tue, 7 Oct 2026 14:46:48 +0200
+Subject: wayland/touch: Do not crash on empty focus surface
+
+Fixes: fb7baffd41 ("wayland/touch: Expose the current touch surface")
+Closes: https://gitlab.gnome.org/GNOME/mutter/-/work_items/4871
+Part-of: <https://gitlab.gnome.org/GNOME/mutter/-/merge_requests/5375>
+
+Origin: upstream, https://gitlab.gnome.org/GNOME/mutter/-/commit/13ed6caed4580d6d1ee8812a4d180ea8b5035ddc
+Applied-Upstream: 13ed6caed4580d6d1ee8812a4d180ea8b5035ddc (main, 2026-10-23)
+Bug: https://gitlab.gnome.org/GNOME/mutter/-/work_items/4871
+
+[iceland +pen4: backport to Ubuntu's 50.1-0ubuntu2.5. On the OnePlus Pad 4
+ (GNOME 50 on Wayland) tearing a tab out of a libadwaita window by touch and
+ dropping it back crashed gnome-shell: the client asks xdg-activation to
+ activate the window with the touch serial, meta_wayland_seat_get_grab_info()
+ walks the touch sequences and touch_can_grab_surface() dereferences a
+ sequence whose focus surface is NULL (coredump 2026-11-10 16:14:40,
+ touch_can_grab_surface+8, x2 = 0). Every other reader of focus_surface in
+ this file already checks it. Ubuntu's 50.1 carries the focus/current
+ surface split this commit fixes but not the fix itself.]
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ src/wayland/meta-wayland-touch.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+--- a/src/wayland/meta-wayland-touch.c
++++ b/src/wayland/meta-wayland-touch.c
+@@ -659,6 +659,9 @@ touch_can_grab_surface (MetaWaylandTouchInfo *touch_info,
+ {
+   MetaWaylandSurface *subsurface;
+ 
++  if (!touch_info->focus_surface)
++    return FALSE;
++
+   if (touch_info->focus_surface->surface == surface)
+     return TRUE;
+ 

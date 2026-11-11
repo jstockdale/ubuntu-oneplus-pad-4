@@ -5456,3 +5456,16 @@ Evidence is device-local under build/audio-work/sb-impl/evidence/2026-11-10/.
    stage (TDM source → LOG → MM7, no Goodix code), and the E19 decision (which Re25 path SB5/SB6 use).
 3. SB4a: the first V/I sense capture with plain modules (E4, the word layout).
 4. SB4b: tfadsp_tx in the TX graph, the first Goodix code on the DSP, with the tree `--with tx`.
+
+## 2026-11-10, evening — the touch tab tear-off crash: Ubuntu's mutter missing an upstream NULL check (+pen4)
+
+The owner's report: dragging a tab out of a window and back into its tab bar by touch crashes GNOME; the mouse does not.
+The apport core from 16:14:40 (read with the +pen3 debug symbols) says: SIGSEGV in `touch_can_grab_surface+8` of
+libmutter-18, reached from xdg-activation (`activation_activate` → `token_can_activate` →
+`meta_wayland_seat_get_grab_info` → `meta_wayland_touch_find_grab_sequence`) with a touch sequence whose
+`focus_surface` is NULL. Ubuntu's 50.1-0ubuntu2.5 has upstream's focus/current touch-surface split but not the fix that
+followed it: upstream main commit 13ed6cae "wayland/touch: Do not crash on empty focus surface" (Alessandro Astone,
+2026-10-23). Our three pen patches do not touch that file; the torch Shell extension was installed but not enabled; the
+flash LED driver has no path into the Wayland touch code. Backported as mutter +pen4 (packaging/mutter/0004, README
+section) — built on the tablet; install at the owner's go, effective at the next login. A research agent had found the
+backtrace before the account's spend limit stopped it; the rest was done here.

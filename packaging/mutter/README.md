@@ -103,3 +103,26 @@ with the pen still hovering: its cursor must still be there and follow. Then rot
 **PASS 2026-11-07 23:00** (installed and held 22:50): parked pen + lock/suspend/resume: no ghost; hovering pen: cursor
 kept and following. The rotation part could not run: the tablet has no accelerometer on the Linux side yet (sensors
 rung, docs/sensors-plan.md).
+
+## +pen4 (2026-11-10): gnome-shell crash on a touch tab tear-off — upstream fix backported
+
+Symptom (owner, 2026-11-10): tearing a tab out of a window and dropping it back into the tab bar **by touch** crashed
+gnome-shell; the same with the mouse did not. Core (apport, 16:14:40): SIGSEGV in `touch_can_grab_surface+8`
+(src/wayland/meta-wayland-touch.c), reached from `activation_activate` → `maybe_activate` → `token_can_activate` →
+`meta_wayland_seat_get_grab_info` → `meta_wayland_touch_find_grab_sequence`: the client (Chrome was the app running)
+asks xdg-activation to activate the new window with the touch serial, mutter walks the touch sequences, and one has
+`focus_surface == NULL` (every other reader in that file checks it; this one dereferenced it). Ubuntu's 50.1-0ubuntu2.5
+carries the focus/current touch-surface split but not its fix.
+
+Fix: upstream commit 13ed6caed4580d6d1ee8812a4d180ea8b5035ddc "wayland/touch: Do not crash on empty focus surface"
+(Alessandro Astone, Canonical; main 2026-10-23; work item 4871, MR 5375) — a three-line NULL check. Carried here as
+`0004-wayland-touch-Do-not-crash-on-empty-focus-surface.patch` with the upstream author kept and an iceland note.
+Not ours to upstream; Ubuntu will get it with a mutter SRU — drop 0004 when `apt changelog mutter` shows it.
+
+Not implicated: the three +pen patches (they do not touch the Wayland touch code), the kernel (#66/#67), and the torch
+work (the LED class driver has no path into this; the `iceland-torch` Shell extension was present but not enabled at
+the time). Build and install: `quilt import -P ubuntu/wayland-touch-Do-not-crash-on-empty-focus-surface.patch 0004-*.patch`
+after 0003, `dch --local +pen` (gives +pen4), build and install as for +pen2/+pen3 (`--allow-change-held-packages`,
+re-hold); the new libmutter loads at the next login. Reproduction protocol for the check: Chrome or GNOME Console with
+two tabs, drag one tab out by finger into its own window, drag it back into the first window's tab bar, repeat five
+times; before the fix the shell restarts (apport writes `/var/crash/_usr_bin_gnome-shell.1000.crash`).
