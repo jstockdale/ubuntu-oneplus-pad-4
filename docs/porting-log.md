@@ -5373,3 +5373,86 @@ race at the APM. Until it is understood:
 - if it recurs, keep the boot as it is for evidence before the reboot.
 
 Evidence is in build/audio-work/sb-impl/evidence/2026-11-10/logout-repro/.
+
+## 2026-11-10, 15:55–16:17 — SpeakerBoost session 2: SB2b, SB1-K and SB3 flown, all PASS
+
+**Inputs.** The H2 host build (sb-impl/PLAN.md §3.3; built 01:54–03:30 on the USB NVMe at the owner's choice) is kernel
+#68, numbers provisional:
+- #66's series (0001–0124);
+- 0126–0131, the SpeakerBoost qdsp6 plumbing, renumbered from sb-impl's 0125–0130 and with the AMDB success
+  `dev_info` (H4) folded in;
+- 0132, the ADSP FastRPC remote heap: 12 MiB, reusable, `qcom,vmids = <0x16 0x25>`, BSD-3-Clause, Fedora 0170 (mzak)
+  credited.
+
+The camera track's 0125 is not in it. Gates:
+- `.config` = #66's;
+- System.map byte-equal up to `__dtb_start`, with only init data shifted after it (every per-cpu, `.data` and `.bss`
+  symbol at #66's address);
+- `.text` byte-identical;
+- Module.symvers equal apart from one new qdsp6 export;
+- the DTB rebuilt without 0132 = #66's 36da8dfa…;
+- the 15 qdsp6 modules at #66's vermagic, `intree=Y`.
+
+Boot image `boot-68-9466ef4c.img`. Before the flights, the kit's mark matching was fixed (a label no longer matches a
+longer one), `sb-qdsp6.sh` was written for the module swap, and Flight 4's baselines were taken on #66 and #67 (equal).
+
+**Flight 3 (SB2b, the remote heap), 15:57–16:03, PASS.** A RAM boot of boot-68; the owner caught fastboot with
+Volume-Down through a restart, because a power-off with the cable in boots straight back up.
+- Boot gates: `Reserved memory: created CMA memory pool at 0x00000000fec00000, size 12 MiB` (reusable,
+  0xfec00000–0xff7fffff). The ADSP node reads "assigned reserved memory node adsp-rpc-remote-heap", and "no reserved
+  DMA memory" remains only for the cdsp. CmaTotal 45,056 kB (+12,288).
+- ADSP recovery was disabled for the boot (the owner's call, review-2 R6).
+- The attach under strace: `INIT_CREATE_STATIC = 0` with the heap SCM-assigned to the DSP (pageslen 1, no "Failed to
+  assign memory"). E11 part 2 answered.
+- The PD made the same two calls as SB2a. Battery, sensor hub, libssc light and accelerometer, the mic probe all
+  normal, and the ADSP alive at 5 min.
+- The tone was heard clean ("not very loud", as the cap intends).
+- The release at the reboot logged nothing on the DSP side.
+
+The temperature gate was reworded. The six dies read 35–44 °C at the tone's first sample, with the board at 43–45 °C
+(CPU) and 36 °C (battery), against 27–36 °C in session 1; the die follows the board. The gate is now the rise from
+onset (≤ 5 °C, here 0) plus an absolute 60 °C ceiling.
+
+**Flight 4 (SB1-K, the H2 qdsp6 set on the plain topology), 16:06–16:08, PASS.** Storage boot of #67, the owner's
+choice; #67's audio baselines equal #66's.
+- `sb-qdsp6.sh install` backed up /lib/modules/7.3.0+ (tablet and host), installed the 15 files, ran depmod, and
+  proved that exactly those 15 differ from #66, each the H2 build's. The tree had been #66's exactly, 946 modules.
+- G-K: `q6apm_amdb_register_modules` present in `[snd_q6apm]`; mixer controls identical (224, 5fa536c2…); the
+  q6apm/GPR boot set identical (4 lines, 335b5adf…); no load-time plumbing message.
+- Mic probe fine. Tone clean, no distortion; 44 °C at most, 1 °C rise.
+
+**Flight 5 (SB3, AMDB registration of tfadsp_tx), 16:09–16:16, PASS.** The tx-stage topology (1a1050c6…,
+device-local), then the wipe and a storage reboot.
+- G-3: `device25.tfadsp_tx1: module 0x1700b912 registered with the AMDB` at 8.18 s. The DSP accepts
+  AMDB_CMD_REGISTER_MODULES in-band from the kernel's APM port (E3).
+- No AMDB, 0x0100101e or topology error. The card present with the new `MultiMedia7 Capture` (00-06), which nobody
+  opened.
+- The SB daemon, started afterwards as a monitor, logged no file request in 5 minutes: registration does not load the
+  `.so` on the shipped SPF either (E3b).
+- Tone clean; 45 °C at most, no rise. Battery and sensors fine.
+- Rollback (X16): plain-2056 back, the wipe, a reboot. The next boot has no MM7 and no AMDB line.
+- The owner keeps H2's qdsp6 set installed: inert on the plain topology (Flight 4), and SB4's starting point.
+
+**Two side findings during Flight 5:**
+- **GNOME Shell crashes with SIGSEGV when a torn-off Chrome tab is dragged back into its window** (16:13:47, 16:14:40,
+  16:15:26). The owner narrowed it to the re-dock and repeated it at about 16:18 on the next boot, plain topology and
+  no SB topology, so SB is not the cause. The log keeps a one-frame JS stack (`ui/init.js:20`), so the fault is native,
+  in mutter's Wayland drag-and-drop. There is no core dump (no coredumpctl). It is not on the five boots before, but
+  those may have had no tab re-dock. Suspect to rule out first: the torch quick-settings extension
+  `iceland-torch@ubuntu-oneplus-pad-4`, enabled since 0.2.51. The owner's call is to fix it after the DSP work.
+- **The audio DSP survived all three crash logouts.** That makes five clean handovers against this morning's one hang.
+  One `CMD timeout for [1001002]` (GRAPH_START, "Failed to start APM port 24", −110 on PRIMARY_TDM_RX_0) came at
+  16:16:18. The owner had logged in at 16:16:10, and the rollback's reboot was issued at 16:16:12.6, 0.7 s after the
+  owner's PipeWire started, so the GRAPH_START was sent during the shutdown teardown. Inconclusive, and not counted as
+  a second hang.
+
+**End state.** #67 on boot_b; SB-P (plain-2056, both UCM diversions); H2's 15 qdsp6 modules; the inert SB daemon and
+its empty tree. Backup of #66's module tree: `/srv/ubuntu-iceland/backups/tablet-modules-7.3.0+-pre-sb1k-20261110-1606.tar.gz`.
+Evidence is device-local under build/audio-work/sb-impl/evidence/2026-11-10/.
+
+**Next.**
+1. Land 0126–0132 in kernel/patches (the numbers and #68 are the owner's go).
+2. Host work for SB4: the TX-link DT patch (`PRIMARY_TDM_TX_0` link, codec, `dai@19`; X6), the `vi-capture` topology
+   stage (TDM source → LOG → MM7, no Goodix code), and the E19 decision (which Re25 path SB5/SB6 use).
+3. SB4a: the first V/I sense capture with plain modules (E4, the word layout).
+4. SB4b: tfadsp_tx in the TX graph, the first Goodix code on the DSP, with the tree `--with tx`.

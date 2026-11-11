@@ -234,6 +234,14 @@ the S1 host day. Order of record: P → CHECKPOINT → Q → S → SB → C6 →
   host build (the series + the SB plumbing renumbered after the camera
   track's 0125/#67 + the heap DT patch, fresh build paths per
   sb-impl/PLAN.md §3.2), then session 2: SB2b → SB1-K → SB3.
+- Status 2026-11-10 (session 2): SB2b (the 12 MiB reusable FastRPC remote
+  heap, RAM boot of #68), SB1-K (H2's qdsp6 module set on the plain topology)
+  and SB3 (in-band AMDB registration of tfadsp_tx from the tx-stage topology)
+  all PASS (porting-log "SpeakerBoost session 2"). Next: land 0126–0132; host
+  work for SB4 (the TX-link DT patch, the vi-capture stage, E19); then SB4a/SB4b.
+- After the DSP work (owner, 2026-11-10): GNOME Shell segfaults when a torn-off
+  Chrome tab is dragged back into its window (mutter Wayland DnD; suspect the
+  0.2.51 torch quick-settings extension first).
 - Rails: A1–A6 verbatim plus A7 (the engine is never instantiated without its
   calibration, enable, Re25 and a started, verified IV path); cap 2056 until
   SB7; nothing above −20 dBFS or longer than 10 s before SB6; one ADSP restart
