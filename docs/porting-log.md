@@ -5546,3 +5546,81 @@ triggers the audio-PD failure on its own: the flash LED (torch or strobe), a USB
 capture start. What 16:39 had and none of these did is a **speaker** start (PRIMARY_TDM_RX_0) at the moment of an
 unplug on a fully loaded system. The 10:00 case adds 7 h of uptime and a session handover. Data: the camera track's
 build/pps-work/c-series/kernel-67/fls-data/boot-1651/.
+
+## 2026-11-10, 16:38–19:21 — F-L1s (the strobe) passes; kernels #69 (led-1 dropped) and #71 (the flash thermistor) flown, #71 flashed
+
+**F-L1s, the strobe, on the flashed #67** (camera track; kit build/pps-work/c-series/kernel-67/fls-kit.sh, runbook
+fls-67.md, data fls-data/). One variable: software strobes of the warm die (yellow:flash-0) through the LED flash class.
+The kit times nothing itself; the PMIC's safety timer must end each pulse, with a software backstop behind it. It polls the
+flash status registers (0xee06–0xee09 on regmap 0-01, ~4 ms) and takes "hardware end" as the moment 0xee09 shows the
+timeout bits of channels 1 and 4 (0x41). It aborts on any STATUS1/STATUS2 bit or a thermal limit, enforces the ladder's
+order and cool-downs, and stops after a failed or unconfirmed step. It was tested on the host against a fake sysfs and a
+simulated timer first. The first run (boot of 16:16) passed S1–S4 and was paused at the SpeakerBoost session's request:
+that boot had lost audio at 16:39:55.9, 0.1 s after the owner unplugged the USB cable and two minutes before the first
+light (the SB entries above; no flash-LED write preceded it). The full ladder ran on the boot of 16:51, 17:01–17:11, with
+SB's silent mic probe after every step:
+
+| step | request | hardware end | allowed | battery in flash | probe |
+|---|---|---|---|---|---|
+| S1 / S2 | 100 mA, 50 ms / 1280 ms | 62 / 1218 ms | 100 mA | - / (noise) | 524 / 520 kB |
+| S3 / S4 | 250 / 500 mA, 200 ms | 202 / 203 ms | as asked | - | 537 / 549 kB |
+| S5 / S6 / S7 | 1 / 1.5 / 2 A, 200 ms | 203 / 203 / 202 ms | as asked | - | 533 / 533 / 447 kB |
+| S8 / S9 | 2 A, 640 / 1280 ms | 618 / 1217 ms | 2000 mA | +2.26 / +2.34 A | 537 / 528 kB |
+
+flash_fault read `flash-timeout-exceeded` after every pulse, STATUS1/STATUS2 stayed 0x00 in every sample, pmh0101-thermal
+never left stage 0, the board thermistors peaked +1.8 °C (after S9), and every probe had 0 CMD timeouts. The owner saw a
+short blink at S1, about 1.3 s at S2, and S8/S9 ending by themselves with nothing odd. The timer counts (n + 1) × ~9.5 ms
+(n = timeout / 10 ms, 7 bits), so stock's "1.28 s" is 1.22 s here, and the backstop was never needed. A torch
+spot-check afterwards shows the flash-mode settings do not leak into the torch (IRES back to 0x0f, ITARGET 9 = 100 mA).
+Not covered: a strobe at low battery or with the charger in, rapid repeated flashes, and the camera stack's hardware-
+strobe path.
+
+**#69 = #67's tree + 0133 (led-1 dropped).** Built incrementally in #67's native tree on the tablet
+(c-series/kernel-69/tablet-build-dt.sh: the source checked against #67's tarball with `tar -d` apart from the board DTS;
+#67's config; only the DTBs and the link may rebuild, and exactly 8 objects did, in 16 s). It was **not** built from the
+repo head, which carries SpeakerBoost's 0126–0132 since 924a28a, so one variable. Gates (bundle-dt.sh, against #67's
+tablet build):
+- config and all 946 modules byte-identical;
+- the normalized DTB diff = the 7 led-1 lines;
+- the DTB byte-identical to a host kbuild of the same source (8a940785);
+- System.map identical through `__dtb_start`;
+- bundle boot-69-6cf67cce.
+
+RAM boot 17:20: only yellow:flash-0 (no white:flash-1), census = #67's on the same module tree (with SB H2's qdsp6 set),
+torch tile and slider over levels 1–255 (ITARGET up to 0x31, channel enable 0x09, status clean), one strobe, SB probes clean.
+The Quick Settings tile was missing at first: GNOME's `disable-user-extensions` had gone back to true (probably after the
+shell crashes of 16:13–16:19, the mutter bug above), and the owner had it set to false again. The owner flashed #69 to boot_b at 17:27
+(flash-69.sh, boot_b only). With led-1 gone, nothing writes channels 2/3 any more, so their registers keep the reset or
+bootloader values (timer 0x93, flash resolution). Their channel enables stay 0.
+
+**#70 = #69 + both stock flash thermistors (draft of 0134), RAM boot only, 17:41.** The SVOOC pump bound as before, its
+four channels reading as on #69 (the review's C4 gate). flash_therm (0x14a) reads 36.6 °C and follows the LED:
+- +2.5 °C after 60 s at 100 mA;
+- +5.1 °C after 60 s at 250 mA (+3.7 °C in the first 11 s, then levelling off around +5.5 °C);
+- back after off;
+- no abort, SB probes 217 / 541 / 467 kB, 0 timeouts.
+
+**cam_flash_therm (0x145) reads open:** a constant -40.96 °C, the bottom of the table. The raw code is 0xffcd of 0xffff,
+so above 100 MΩ against the 100 kΩ pull-up, and it stays put while the LED is hot. The DT matches stock's
+(the same reg, ratiometric, 200 µs; stock adds only `qcom,adc-tm-type`, and its ADC pinctrl does not touch PMH0101).
+The SID and the scaling are proven by 0x14a beside it. Open question: either nothing is fitted on PMH0101's AMUX2_THM
+input on this unit, or the dedicated THM inputs need a setup stock does elsewhere. The next test is a diagnostic DT with
+stock's other PMH0101 THM channels (0x144, 0x146–0x149, 0x14b). Owner: treat it as not fitted for now and revisit before
+a release.
+
+**#71 = #69 + 0134 (0x14a only), 18:10 build, RAM boot 19:08, flashed 19:20.** Gates against #69:
+- config and modules byte-identical;
+- the DTB diff = the 4 channel@14a lines;
+- the DTB = the host kbuild e621eee3;
+- System.map identical through `__dtb_start`.
+
+On the RAM boot the census matched #69's, with 7 thermistor channels and the SVOOC pump bound. flash_therm drifted 28.7 → 30.3 °C in
+2 minutes with the torch off: a fresh boot's warm-up, beyond the sheet's 1 °C, so recorded as a deviation (the same
+node as #70's). The torch checked, the probe was clean, and the owner flashed boot_b (flash-71.sh).
+- **boot_b = boot-71-bdecf6d6** (sha256 bdecf6d6a3f68286…, read back), boot_a untouched.
+- Post-flash: extension active, guard active, SVOOC bound, probe 561 kB, 0 timeouts.
+- Running: `#4 SMP PREEMPT Tue Nov 10 18:10:12 PST 2026`, release 7.3.0+, the module tree unchanged (no install).
+
+Open: 0x145; a flash_therm-based cutoff (nothing acts on the thermistor yet: the torch's protection is still the
+auto-off and the guard); torch soaks above 100 mA (now possible: 250 mA levels off near +5.5 °C, so 500 mA may sit near
+stock's 46 °C flash limit; the 2-minute auto-off at ≥ 300 mA stays until a soak says otherwise).
