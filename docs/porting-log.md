@@ -5527,3 +5527,12 @@ In the 16:57–16:58 cable test no graph started within a fraction of a second o
 more after it). That leaves the coincidence itself untested. The morning case's PRM timeouts (hardware-resource
 release/request, the LPASS clocks) make a clock-vote conflict inside the DSP the next thing to look at. A test would
 start a tone or probe at the moment of an unplug.
+
+**Confound for the 16:39 case (from the top session).** From 16:37:30 to about 16:40:30 a full mutter package build ran on
+the tablet itself (`dpkg-buildpackage`, parallel = nproc, the +pen4 backport for the gnome-shell touch-DnD crash): all
+CPUs saturated and the UFS busy. A host-side agent also read /var/crash and ran gdb on the tablet around 16:2x,
+read-only. Neither changed display, audio, LED or module state. So the GRAPH_START at 16:39:55.9 met a USB unplug, a
+codec-bus parity error **and** a fully loaded system. The failure outlasted the load: first starts after idle at 16:47,
+16:48, 16:49 and 16:50 still timed out with the build finished, until the 16:51 reboot. So load can at most be part of
+the trigger, not what kept the audio PD degraded. A reproduction attempt should vary load as one variable: the
+coincident start under idle CPU first, then under a parallel build.
