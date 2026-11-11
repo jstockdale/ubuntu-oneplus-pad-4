@@ -5469,3 +5469,42 @@ followed it: upstream main commit 13ed6cae "wayland/touch: Do not crash on empty
 flash LED driver has no path into the Wayland touch code. Backported as mutter +pen4 (packaging/mutter/0004, README
 section) — built on the tablet; install at the owner's go, effective at the next login. A research agent had found the
 backtrace before the account's spend limit stopped it; the rest was done here.
+
+## 2026-11-10, 16:40–16:59 — a third "DSP does not answer" case after a USB unplug; torch and USB-C ruled out as triggers on their own
+
+**The case.** On #67 (up since 16:16, H2's qdsp6 set, plain-2056), during the flashlight session's strobe flight
+(reads only at that point), the owner unplugged the USB cable.
+- At 1410.47 s a wcd9390 (sdw:2:0:0217:010e) "Parity error detected".
+- 60 ms later a speaker GRAPH_START went out and was never answered: `CMD timeout for [1001002]`, "Failed to start APM
+  port 24", −110 on PRIMARY_TDM_RX_0. PipeWire logged `snd_pcm_start: Connection timed out`.
+- At 1411.2 s battmgr reported the unplug ("PD source stayed at 196000 uV").
+- From then on, every first start after the sink went idle timed out after 5 s, and PipeWire's immediate retry then
+  played. The owner heard Chrome, and all six amps were at MANSTATE 9. Two silent mic probes recorded nothing, each
+  with a timeout.
+
+There were no PRM timeouts and no "No graph found" latch, so this is milder than the 10:00 case. A reboot cleared it.
+
+**The flash-LED hypothesis.** It came from the two clear cases following an LED write: the torch guard switched a lit
+torch off at 09:59:40.67, and there was a refused strobe attempt at about 16:39:50. The five clean handovers had no LED
+write (the guard writes only to lit LEDs).
+
+**Tested on a fresh #67 boot (16:51–16:59), the owner's go.** A silent mic probe was taken only once the speaker PCM was
+`closed`, since the failing operation is the first start after idle. Probes 1–12 all recorded and none timed out:
+- torch on/off at level 5 (≈ 10 mA) for 5 s;
+- torch on/off at level 192 (≈ 370 mA, this morning's level) for 5 s, pmh0101-thermal 37 °C after;
+- a USB-C replug, then several plug and unplug events (PD source lines at 434–460 s), with the known SoundWire clash at
+  the plug-in.
+
+One probe in the middle of the cable events recorded an empty file, with no DSP timeout and no PipeWire line,
+probably the mic node being rebuilt.
+
+So neither the torch path nor a USB-C cable event triggers the hang by itself.
+
+**Still untested:**
+- **flash (strobe) mode**, the 16:39:50 case: the flashlight session's strobe ladder with a probe after each strobe
+  settles it;
+- **long uptime**: 7 h before the 10:00 case;
+- the coincidence of a cable or codec-bus event with a graph start inside the same ~100 ms, as at 16:40.
+
+Rule kept: an SB flight stops at the first `CMD timeout` and is not judged on that boot. Evidence is in
+build/audio-work/sb-impl/evidence/2026-11-10/k67-apm-1640/.
