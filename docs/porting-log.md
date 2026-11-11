@@ -5536,3 +5536,13 @@ codec-bus parity error **and** a fully loaded system. The failure outlasted the 
 16:48, 16:49 and 16:50 still timed out with the build finished, until the 16:51 reboot. So load can at most be part of
 the trigger, not what kept the audio PD degraded. A reproduction attempt should vary load as one variable: the
 coincident start under idle CPU first, then under a parallel build.
+
+**Strobe mode ruled out (17:01–17:12, the flashlight session's F-L1s on the 16:51 boot).** Nine strobes ran on
+yellow:flash-0: 100 mA for 50 ms and 1.28 s; 250 mA, 500 mA, 1 A, 1.5 A and 2 A for 200 ms; then 2 A for 640 ms and
+1.28 s. A 100 mA torch check followed. The silent mic probe from idle after every step recorded 447–549 kB, with
+0 timeouts. Codec-bus events also met graph starts three times without a hang: a wcd9390 parity error at 17:03:58.97,
+a 6ad0000 SoundWire clash at 17:04:41.74, and both at 17:08:52.6, each at a probe's mic start. So none of these
+triggers the audio-PD failure on its own: the flash LED (torch or strobe), a USB-C cable event, a codec-bus event at a
+capture start. What 16:39 had and none of these did is a **speaker** start (PRIMARY_TDM_RX_0) at the moment of an
+unplug on a fully loaded system. The 10:00 case adds 7 h of uptime and a session handover. Data: the camera track's
+build/pps-work/c-series/kernel-67/fls-data/boot-1651/.
