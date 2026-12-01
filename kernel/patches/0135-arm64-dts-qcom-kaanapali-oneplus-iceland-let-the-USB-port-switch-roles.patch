@@ -1,0 +1,51 @@
+From: John Stockdale <jstockdale@gmail.com>
+Date: Sun, 30 Nov 2026 21:40:00 -0800
+Subject: [PATCH] arm64: dts: qcom: kaanapali-oneplus-iceland: let the USB port switch roles
+
+The board tree pins the USB controller to a high-speed peripheral and
+deletes the SoC tree's usb-role-switch (Perpetua 21ddfa3fbbcc, "keep USB
+a high-speed peripheral", 2026-10-18: "role changes from the Type-C port
+are not wired up"). They are wired up now: the glue manages the roles
+and the VBUS override from the connector events (Perpetua 4daa98a10ed7,
+"usb: dwc3: qcom: manage runtime power from connector roles",
+2026-10-23, in this tree), the Type-C connector's port@0 already points
+at the controller's high-speed endpoint, and UCSI over pmic_glink
+already negotiates the data role: with a powered dock attached the port
+reports data role host and power role sink, but no host controller
+exists to enumerate anything, so hubs, docks, keyboards and sticks are
+never seen.
+
+Drop the peripheral pin and keep the SoC tree's role switch, so the
+controller runs in OTG mode and follows the connector: device until a
+host-role event, host (xHCI) when a dock or hub is attached. The
+high-speed limit stays for now: the SuperSpeed lanes may be carrying
+DisplayPort, and USB 2.0 host is the first flight; SuperSpeed host is a
+later, separate change (the Fedora iceland port runs it with its
+USB3+DP PHY patches). The Fedora port has run host mode this way since
+2026-10-22 (hubs, keyboards, mice, sticks).
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Mythos 5.1 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+--- a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
++++ b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+@@ -1884,12 +1884,12 @@
+ 
+ &usb {
+ 	/*
+-	 * Role changes from the Type-C port are not wired up yet, and the
+-	 * SuperSpeed lanes may carry DisplayPort: stay a high-speed peripheral.
++	 * OTG with the SoC tree's role switch: the connector's UCSI sets the
++	 * data role and the glue follows it (device until a host event, xHCI
++	 * host with a dock or hub). High speed only for now: the SuperSpeed
++	 * lanes may carry DisplayPort.
+ 	 */
+-	dr_mode = "peripheral";
+ 	maximum-speed = "high-speed";
+-	/delete-property/ usb-role-switch;
+ 
+ 	status = "okay";
+ };
