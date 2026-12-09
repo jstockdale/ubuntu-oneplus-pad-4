@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Tue, 8 Dec 2026 16:29:54 -0800
+Subject: [PATCH] power: supply: qcom_battmgr: release the Kaanapali Oplus
+ input on every plug event
+
+The charging work runs on every plug event and every new PD offer. It
+writes the charger enable and ramps the input limit, but it never
+releases the input: the release (input limit -1) is sent only when a
+direct charger's PPS session ends.
+
+On this firmware a suspended input stays suspended under any positive
+limit (flights F5a/F5b/F5c, 2026-11-04/05: limit 0 sets usb_suspend, 2000
+leaves it set, -1 clears it). The stock host sends the release on every
+plug-state change and two seconds after a PD source offers under 100 mA
+(oplus_hal_adsp.c: oplus_chg_suspend_charger(false, PD_PDO_ICL_VOTER),
+sourcecap_suspend_recovery_work).
+
+Seen on a pass-through dock, 2026-12-06 to 2026-12-08: the input sat at
+0 mA under a 9 V 2 A contract for hours, through re-plugs and through
+the charging work, and charged again right after a PPS session's exit
+had sent the release. Which firmware vote held the input is not on
+record, so that this write cures that state is inferred, not shown.
+
+Send the release from the charging work, after the charger enable and
+before the ramp, unless a direct charger holds the input.
+
+Loaded on the tablet on 2026-12-08 (the module swapped in with the
+dock unplugged) and charging normally since, through one full dock
+disconnect. No wedge has occurred yet, so the cure is still unproven.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_battmgr.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 6a68cb845c03..08d644559a7d 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -2945,6 +2945,7 @@ static void qcom_battmgr_oplus_update_source_caps(struct qcom_battmgr *battmgr)
+ static void qcom_battmgr_oplus_charging_worker(struct work_struct *work)
+ {
+ 	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, oplus_charging_work);
++	int unsuspend;
+ 	int ret;
+ 
+ 	mutex_lock(&battmgr->lock);
+@@ -2955,6 +2956,19 @@ static void qcom_battmgr_oplus_charging_worker(struct work_struct *work)
+ 	}
+ 
+ 	ret = qcom_battmgr_request_property(battmgr, BATTMGR_OPLUS_PROPERTY_SET, OPLUS_CHG_EN, 1);
++	/*
++	 * On this firmware a suspended input stays suspended under any
++	 * positive limit: only the release (-1) lifts it, and the stock host
++	 * sends that on every plug change. A direct charger's hold on the
++	 * input is left alone.
++	 */
++	if (!ret && !qcom_battmgr_oplus_input_held(battmgr)) {
++		unsuspend = qcom_battmgr_request_property(battmgr, BATTMGR_OPLUS_PROPERTY_SET,
++							  OPLUS_USB_INPUT_CURRENT_LIMIT,
++							  UINT_MAX);
++		if (unsuspend)
++			dev_warn(battmgr->dev, "failed to release the input: %d\n", unsuspend);
++	}
+ 	mutex_unlock(&battmgr->lock);
+ 	if (ret) {
+ 		dev_err(battmgr->dev, "failed to enable charging\n");

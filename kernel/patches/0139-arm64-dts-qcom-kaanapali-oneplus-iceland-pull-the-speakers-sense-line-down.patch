@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Wed, 2 Dec 2026 22:10:40 -0800
+Subject: [PATCH] arm64: dts: qcom: kaanapali-oneplus-iceland: pull the
+ speakers' sense line down
+
+gpio124 (i2s0_data1) is the return line of the primary TDM port: each of
+the six amplifiers drives it in its own slot only, and nobody drives slots
+6 and 7 or the line while the amplifiers are idle. The vendor device
+tree pulls this pin down; do the same, so that the undriven line has a
+defined level. The drive strengths are left as they are.
+
+Flown 2026-12-04 (RAM boot): the pin reads pull-down, the amplifiers'
+words are bit-exact as before and playback is unchanged. The words of
+ones that the capture shows in slots 6 and 7 while amplifiers are
+active are still there, so they are driven, not a floating line: this
+patch neither explains nor removes them.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+index bcea7e7baec9..6eef37414f8d 100644
+--- a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
++++ b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+@@ -1899,11 +1899,15 @@ data0-pins {
+ 			bias-disable;
+ 		};
+ 
++		/*
++		 * The return line: the amplifiers drive it only in their own
++		 * slots, so it is pulled down between them, as on stock.
++		 */
+ 		data1-pins {
+ 			pins = "gpio124";
+ 			function = "i2s0_data1";
+ 			drive-strength = <8>;
+-			bias-disable;
++			bias-pull-down;
+ 		};
+ 
+ 		ws-pins {

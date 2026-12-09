@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Wed, 2 Dec 2026 18:06:11 -0800
+Subject: [PATCH] ASoC: qcom: audioreach: let the PCM modules take up to 8
+ channels
+
+audioreach_pcm_set_media_format() configures the PCM converter, encoder
+and decoder of a stream sub-graph and refuses more than 4 channels
+before it builds its payload. Nothing behind the test is limited to 4:
+the payload is sized from the channel count, the channel map is copied
+up to AR_PCM_MAX_NUM_CHANNEL (8), and the default map knows 8 channels.
+
+The OnePlus Pad 4's V/I sense capture is an 8-channel stream:
+MultiMedia7 at S32_LE, 8 channels, 48 kHz from PRIMARY_TDM_TX_0. With
+the capture front end offering that format the stream opens and takes
+its hw_params, the back end takes the device graph's media format and
+prepares, and the front end's prepare then fails here (tablet,
+2026-12-02):
+
+  q6apm-dai ...: Error: Invalid channels (8)!
+  q6apm-dai ...: q6apm_dai_prepare: CMD Format block failed
+
+Test against AR_PCM_MAX_NUM_CHANNEL instead. The same test in
+audioreach_shmem_set_media_format() stays as it is: only the write
+endpoints of a playback reach it, the read endpoint of a capture has no
+case in audioreach_set_media_format(), and no playback here has more
+than 2 channels to try it with.
+
+Flown 2026-12-02 and 2026-12-04 with the q6apm-dai change: the front
+end's prepare succeeds and the 8-channel capture runs.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ sound/soc/qcom/qdsp6/audioreach.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index 0e99c1ce7546..d336ef92630f 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -1783,7 +1783,7 @@ static int audioreach_pcm_set_media_format(struct q6apm_graph *graph,
+ 	int payload_size;
+ 	int i, j;
+ 
+-	if (num_channels > 4) {
++	if (num_channels > AR_PCM_MAX_NUM_CHANNEL) {
+ 		dev_err(graph->dev, "Error: Invalid channels (%d)!\n", num_channels);
+ 		return -EINVAL;
+ 	}

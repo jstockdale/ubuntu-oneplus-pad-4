@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Tue, 10 Nov 2026 16:59:19 -0800
+Subject: [PATCH] arm64: dts: qcom: kaanapali-oneplus-iceland: add the
+ speakers' V/I sense back end
+
+The six TFA9865 amplifiers return their voltage and current sense on
+the primary TDM port's second data line (gpio124, i2s0_data1). Each
+drives its own slot of the 8 x 32-bit, 48 kHz frame that the playback
+link clocks, with the slot and source map it gets at probe (registers
+0x20-0x22, and 0x68 = 0x0914): the stock container's values, from the
+Fedora iceland port's TDM setup. Stock records the return through its
+VI feedback back end, PRIMARY TDM TX at 8 channels x 32 bit, 48 kHz,
+for its speaker-protection graph. This board has no link for it.
+
+Add a back-end link for PRIMARY_TDM_TX_0 with the playback link's slot
+setup, and a dai@19 node that votes the port's bit clock
+(LPASS_CLK_ID_PRI_TDM_IBIT) for the capture side, so that a capture
+runs with or without playback. Both sides vote the same clock with the
+same attribute. The clock framework counts the two consumers, so the
+DSP sees one request, and the vote ends with the last of them. The
+attribute has to match: the clock provider's xlate stores the
+attribute of the latest consumer on the shared clock.
+
+The link's codec is the six amplifiers, as on the playback link,
+because a link without a codec is taken as a front end. Their DAI has
+no capture stream. For a back end the core takes the link's directions
+from the CPU DAI, and it skips a codec DAI without the stream at
+startup, hw_params and hw_free. The DAI mutes playback only
+(no_capture_mute) and has no capture widget. The machine driver's TDM
+hw_params stores the slot mask on the amplifier DAI, the mask the
+playback link stores, because the DAI has no set_tdm_slot. A capture
+on this link therefore writes no amplifier register.
+
+The link goes after the existing ones, so their runtime ids do not
+move. The return line keeps its pin state (bias-disable, where stock
+pulls it down), so slots 6 and 7, which no amplifier drives, may read
+noise.
+
+Credit: the amplifiers' sense setup this relies on is the Fedora
+iceland port's (their 0046 and 0104, mzak), carried here as 0017 and
+0019.
+
+Flown as RAM boots: the link alone on 2026-11-10 (card, PCM list,
+controls and the playback path unchanged), captures on 2026-12-02 and
+2026-12-04, with the topology's sense endpoint set to drive data out
+as the speaker endpoint is. The capture runs with and without
+playback, and the amplifiers' state does not move.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/qcom/kaanapali-oneplus-iceland.dts    | 43 +++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+index 0432cd32bf6c..bcea7e7baec9 100644
+--- a/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
++++ b/arch/arm64/boot/dts/qcom/kaanapali-oneplus-iceland.dts
+@@ -363,6 +363,38 @@ platform {
+ 				sound-dai = <&q6apm>;
+ 			};
+ 		};
++
++		/*
++		 * The speakers' V/I sense return, stock's VI feedback back end:
++		 * the six amplifiers drive their sense words onto the second data
++		 * line, each on its own slot of the playback link's frame (8 slots
++		 * x 32 bit, 48 kHz, LPASS clocked), so the capture side takes the
++		 * same slot setup. The amplifiers are the link's codec because they
++		 * drive the line; their DAI has no capture stream, so a capture
++		 * never calls into them, and their sense setup stays the one they
++		 * get at probe.
++		 */
++		primary-tdm-capture-dai-link {
++			link-name = "Primary TDM Capture";
++
++			cpu {
++				sound-dai = <&q6apmbedai PRIMARY_TDM_TX_0>;
++				dai-tdm-slot-num = <8>;
++				dai-tdm-slot-width = <32>;
++				dai-tdm-slot-tx-mask = <1 1 1 1 1 1 1 1>;
++				dai-tdm-slot-rx-mask = <1 1 1 1 1 1 1 1>;
++			};
++
++			codec {
++				sound-dai = <&tfa9865_tl>, <&tfa9865_tr>,
++					    <&tfa9865_ml>, <&tfa9865_mr>,
++					    <&tfa9865_bl>, <&tfa9865_br>;
++			};
++
++			platform {
++				sound-dai = <&q6apm>;
++			};
++		};
+ 	};
+ 
+ 	pogo_vcc: pogo-vcc-regulator {
+@@ -1602,6 +1634,17 @@ dai@18 {
+ 		clocks = <&q6prmcc LPASS_CLK_ID_PRI_TDM_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+ 		clock-names = "bclk";
+ 	};
++
++	/*
++	 * The sense return on the same port: its own vote for the shared bit
++	 * clock, so that a capture runs with or without playback. The vote is
++	 * the same clock with the same attribute as the playback side's.
++	 */
++	dai@19 {
++		reg = <PRIMARY_TDM_TX_0>;
++		clocks = <&q6prmcc LPASS_CLK_ID_PRI_TDM_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
++		clock-names = "bclk";
++	};
+ };
+ 
+ &remoteproc_adsp {

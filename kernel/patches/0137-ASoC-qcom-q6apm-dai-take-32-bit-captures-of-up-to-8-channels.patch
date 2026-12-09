@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Stockdale <jstockdale@gmail.com>
+Date: Wed, 2 Dec 2026 17:17:15 -0800
+Subject: [PATCH] ASoC: qcom: q6apm-dai: take 32-bit captures of up to 8
+ channels
+
+The capture front end offers S16_LE and S24_LE at 2 to 4 channels, and
+hw_params knows the same two formats. A front end whose topology asks
+for anything else cannot be opened: the core intersects the component's
+limits with the front-end DAI's stream, the format mask comes out empty
+and the channel range inverted, and snd_pcm_hw_constraints_complete()
+fails the open with -EINVAL and a debug message only.
+
+The OnePlus Pad 4's V/I sense capture is such a front end. Its back end
+is PRIMARY_TDM_TX_0 at 8 slots of 32 bits, which the machine driver
+fixes for every TDM port, and the capture is meant to record the slots
+as they are: MultiMedia7 at S32_LE, 8 channels, 48 kHz. On the tablet
+(2026-12-02, RAM boot of the series plus the sense back end) the route
+connected, the back end opened and the DSP took the stream graph's
+open, and then the open failed there:
+
+  MultiMedia7 Capture: ASoC: open FE MultiMedia7 Capture
+  snd-sc8280xp sound: snd_pcm_hw_constraints_complete failed
+
+Offer S32_LE and up to 8 channels on capture, and map S32_LE to 32 bits
+in hw_params. The media format the driver then sends is already
+generic: bit width, bits per sample and Q factor follow the width (32,
+32, Q31), and the default channel map knows 8 channels, as playback
+uses it. The buffer limits hold: a period of 480 frames is 15360 bytes
+at 32 bytes a frame, inside 6144 to 65536.
+
+Other captures keep what they have, because each front end stays
+limited by its own stream: the microphone front end on the same tablet
+reports S16_LE and 2 channels only.
+
+Flown 2026-12-02 and 2026-12-04 (RAM boots, the module installed on
+the tablet): the front end opens at S32_LE, 8 channels, 48 kHz, and
+the DSP's MFC, PCM converter and shared-memory endpoint take it:
+240,000 frames in a 5 s capture, no overrun.
+
+Signed-off-by: John Stockdale <jstockdale@gmail.com>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ sound/soc/qcom/qdsp6/q6apm-dai-driver.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai-driver.c b/sound/soc/qcom/qdsp6/q6apm-dai-driver.c
+index 4ad727eba7b8..9d70d7d33f8c 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-dai-driver.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai-driver.c
+@@ -148,12 +148,13 @@ static const struct snd_pcm_hardware q6apm_dai_hardware_capture = {
+ 				 SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME |
+ 				 SNDRV_PCM_INFO_NO_REWINDS | SNDRV_PCM_INFO_SYNC_APPLPTR |
+ 				 SNDRV_PCM_INFO_BATCH),
+-	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE),
++	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
++				 SNDRV_PCM_FMTBIT_S32_LE),
+ 	.rates =                SNDRV_PCM_RATE_8000_48000,
+ 	.rate_min =             8000,
+ 	.rate_max =             48000,
+ 	.channels_min =         2,
+-	.channels_max =         4,
++	.channels_max =         8,
+ 	.buffer_bytes_max =     CAPTURE_MAX_NUM_PERIODS * CAPTURE_MAX_PERIOD_SIZE,
+ 	.period_bytes_min =	CAPTURE_MIN_PERIOD_SIZE,
+ 	.period_bytes_max =     CAPTURE_MAX_PERIOD_SIZE,
+@@ -606,6 +607,9 @@ static int q6apm_dai_hw_params(struct snd_soc_component *component,
+ 	case SNDRV_PCM_FORMAT_S24_LE:
+ 		prtd->bits_per_sample = 24;
+ 		break;
++	case SNDRV_PCM_FORMAT_S32_LE:
++		prtd->bits_per_sample = 32;
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}

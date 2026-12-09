@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# OnePlus Pad 4: two options the bench asked for in December 2026.
+#
+# The USB monitor, as a module: bus traces for USB faults. It was missing on
+# 2026-12-09, when the dock's SuperSpeed link stalled the LAN adapter's bulk
+# OUT endpoint and the xHCI trace events had to stand in.
+CONFIG_USB_MON=m
+
+# zswap: a compressed cache in front of a disk swap that writes its cold
+# pages back to the disk, which zram cannot do (no CONFIG_ZRAM_WRITEBACK
+# here). Built in and off by default: turning it on, and retiring the zram
+# tier for it, is a userspace decision that has not been taken.
+CONFIG_ZSWAP=y
+CONFIG_ZSWAP_COMPRESSOR_DEFAULT_ZSTD=y
+# CONFIG_ZSWAP_DEFAULT_ON is not set
