@@ -5624,3 +5624,149 @@ node as #70's). The torch checked, the probe was clean, and the owner flashed bo
 Open: 0x145; a flash_therm-based cutoff (nothing acts on the thermistor yet: the torch's protection is still the
 auto-off and the guard); torch soaks above 100 mA (now possible: 250 mA levels off near +5.5 °C, so 500 mA may sit near
 stock's 46 °C flash limit; the 2-minute auto-off at ≥ 300 mA stays until a soak says otherwise).
+
+## 2026-11-30 — kernel #72 (0135, the USB role switch): a note written on 2026-12-09
+
+No entry was written when #72 was built and flashed. What is on record: `boot-72-e46a455a.img` = #71 + 0135, a
+DT-only build; boot_b held it on 2026-12-02 (the whole partition compared); `uname -v` reads
+`#5 SMP PREEMPT Mon Nov 30 21:31:43 PST 2026`. Since then the tablet has run with a pass-through dock: hubs, serial
+adapters, storage and USB Ethernet enumerate, with the port as data host and power sink.
+
+One thing 0135's description does not match: it keeps `maximum-speed = "high-speed"` and calls SuperSpeed host "a
+later, separate change", and the running device tree still has that property, but the dock enumerates at 10 Gbps
+(`usb 2-1: new SuperSpeed Plus Gen 2x1`). The limit binds the gadget side only. So SuperSpeed host is in daily use
+without ever having been a step of its own (see the dock entry of 2026-12-09).
+
+## 2026-12-02 and 2026-12-04 — SB4a flown: the amplifiers' sense capture works, and the sense word is decoded
+
+RAM boots only, the owner present for every tone (1 s at −30 dBFS, nothing above −20 dBFS, captures ≤ 5 s). Images:
+`boot-sb4a-0135-ce4fd31a` (the series 0001–0135 + the sense back end, 0136) and `boot-sb4a-pd-83f47577` (+ the
+sense line's pull-down, 0139). The full record is device-local (build/audio-work/sb-impl/FLIGHTS.md §18.6–18.11 and
+the flight sheets); numbers only here.
+
+**2026-12-02, four attempts at SB4a-2 (the `vi-capture` topology on the sense back end).**
+1. The capture front end could not be opened (`snd_pcm_hw_constraints_complete failed`): q6apm-dai offered S16/S24 at
+   2–4 channels, the front end asks for 8 × S32. → 0137.
+2. The open passed and the front end's prepare failed (`Invalid channels (8)!`): the PCM modules' media format
+   refused more than 4 channels. → 0138.
+3. The capture ran alone, but with the sense port running the DSP refused to start the speaker port
+   (`Failed to start APM port 24`, GRAPH_START status 1). The two endpoints of the PRIMARY interface differed in one
+   TDM interface field: data-out enable was 0 on the sense endpoint, an inference of ours, and 1 on the speaker
+   endpoint; the vendor calibration holds no TDM interface payload with 0. The topology token was set to 1.
+4. Complete: MultiMedia7 at 8 channels S32_LE 48 kHz, 240,000 frames in 5 s without overrun; the capture and the
+   playback start and stop in all four orders; no amplifier leaves its operating state and no amplifier register
+   changes. Idle, all eight channels read zero.
+
+**What the capture carries.**
+- The DSP's MFC orders the slots by channel type, so the capture's channels are not the wire's slots: channel 3 =
+  slot 5, 4 = slot 3, 5 = slot 4, 6 = slot 7, and channel 7 is a fill that equals channel 6.
+- At flight level the amplifiers stay in their low-power mode and each slot carries die-temperature telemetry (the
+  values 0, 1 and a marker, 0x95f0, in a 20-frame cycle), not voltage and current.
+- With the amplifiers' low-power field at the value the vendor's calibration profile writes (written and restored
+  around each capture, with the owner's go for each write) every slot carries one word, **I × 0x95f0 + V**. V, the
+  low part (about 140–300), follows the PipeWire protection chain's computed gain to three digits at 200, 440, 1000
+  and 2000 Hz, in the same phase on all six amplifiers, and reads a constant 0.897 on the middle pair. I, the high
+  part (a code in an 11-bit range), differs per driver type and with frequency. Offsets: V 186–223, I 490–1310 per
+  amplifier. Swapping the two source selectors on one amplifier changes nothing.
+- The low-power field alone is the gate; the idle-power field only keeps an amplifier awake without signal. The
+  vendor's playback profile leaves both automatic, so the hold is a measurement aid for the ladder (SB6), not part
+  of normal operation.
+
+**2026-12-04, the pull-down (0139).** The pin reads pull-down, the telemetry is bit-exact as before, playback is
+unchanged. The words of ones in channels 6/7 (one physical slot) are still there while a right-side amplifier is
+active, with a 20-frame period: not a floating line, and still unexplained.
+
+**Seen in passing.** `SWR bus clsh detected` from the SoundWire controller about 1.1 s after each of the three
+playback starts of the 2026-12-04 boot; not a stop pattern, not investigated.
+
+**State.** The speakerboost `vi-capture` topology (data-out enable 1) and the two patched qdsp6 modules are
+installed on the tablet; the stream cap is at 2056 (−12 dB) for the ladder, so the tablet plays 12 dB below the
+shipped default until SB7 or a deliberate switch back. **SB4b is prepared and not flown** (the `tx` topology
+rebuilt with the fix; two boots: a negative control with the module file absent, whose daemon trace shows how the
+audio PD asks for a module file, then the module present).
+
+## 2026-12-02 to 2026-12-04 — GPU hangs under Chromium and Electron; Mesa 26.2.4 on this tablet
+
+The Adreno 840 hangs are the hardware hang-detect interrupt on ring 2 (normal priority); this kernel has no
+devcoredump for a8xx, so the capture is debugfs `dri/0/hangrd` (one capture kept device-local). Reproduced in the
+Claude app's browser pane, not in Chrome in three runs. Chrome falls back to software GL after three GPU-process
+crashes in a run, which is what made YouTube stutter there; the Firefox snap brings its own Mesa and runs llvmpipe.
+Gaps against Linux 7.4 in the a8xx driver, read from the source: the RPMh dependency votes use `gmu->dev`, no CLX,
+no preempt-record reset, and the keepalive register at `a8xx_gpu.c:1141`. Mesa was upgraded on the tablet from
+26.0.8 to 26.2.4 on 2026-12-04 (21 packages kept as a rollback kit, device-local); whether that stops the hangs is
+not shown. Neither the Mesa floor nor a kernel backport is in the build yet.
+
+## 2026-12-06 to 2026-12-09 — charging on the pass-through dock: 0 mA offers, the wedge, 0140
+
+**The dock's offer follows its charger.** The offer the firmware reads is logged by 0072. On this dock its 20 V
+entry tracked "the charger's wattage minus 15 W" (4.25, 3.75, 2.5, 1.5 A = 100, 90, 65, 45 W), and when the charger
+gave the dock 15 W the offer became a single `5 V 0 mA`, which the tablet honours by drawing nothing: 04:04–11:41
+on 2026-12-06 (100 % → 68 %), again on 2026-12-07 from 16:33. The owner confirmed a charger that could not give
+enough; its port's rating rose from 45 W to 70 W at 20:59:19 when that was changed.
+
+**The wedge, the tablet's own fault.** After such an episode the tablet drew 0 mA from good offers (9 V 2 A, 8.9 V
+on the port, input limit 1.5 A): 18:47–20:38 and 20:51–20:55 on 2026-12-07, through dock re-plugs and through the
+driver's charging work run by hand. The charger firmware's log (the 0069/0070 ulog module, a private tracing
+instance) shows the input at 0 mA in its standby state, and `usb_suspend: 1` after a 0 mA offer. On 2026-12-08 it
+happened three more times with no 0 mA offer logged, each time at a failed 9 V request, and twice cleared by
+itself. Both earlier recoveries followed a PD PPS session on a charger plugged straight in, whose exit sends the
+input release (input limit −1). The November flights had shown: limit 0 sets the firmware's suspend, a positive
+limit leaves it set, −1 clears it; the stock host sends −1 on every plug-state change, ours only at a PPS exit.
+Which firmware vote holds the input in the wedge is not on record.
+
+**0140.** The charging work now sends the release on every plug event unless a direct charger holds the input.
+Built as a module (only that function's code differs from #72's module), loaded on 2026-12-08 at 18:50 by a live
+swap with the dock unplugged for 12 s (a self-firing script around `battmgr-swap.sh`, verified by the loaded
+module's build ID) and installed on the root filesystem. Charging has been normal since, through one full dock
+disconnect; **no wedge has occurred yet, so the cure is unproven.**
+
+**Open on charging.** (1) The 9 V × 1.5 A ceiling for PD sources (stock's 13.5 W) is all the tablet takes: with a
+busy system (7–13 W) the battery barely gains; it fell to 5 % on 2026-12-08. (2) With `protocols vooc,pps` and the
+pump-switch current at its default 0, a PPS charger costs the lift plus a 60 s hold at 0 mA on every attach and
+never direct-charges; the defaults need a decision. (3) The input falls to 0 mA for about a second every 20–45 s
+while VBUS stays up, with 15–26 W from the battery in that second; seen before and after 0140, unexplained.
+
+## 2026-12-09 — the dock's SuperSpeed link stalls the LAN adapter; flipping the plug cures it
+
+02:20–02:59: `r8152 … Tx timeout` about every 8 s on the RTL8153 behind the dock, each followed by the driver's
+device reset; ping to the gateway in 5–8 s stalls, 17 % lost. The same timeouts had run on the 10 GbE adapter on
+2026-12-08, 18:50–20:00. The kernel has no usbmon; an xHCI trace of bulk URBs showed bulk IN flowing while bulk OUT
+stopped completing within a second after each reset. EEE off on the adapters did not help. The tablet's SuperSpeed
+port counted link errors at about the stall rate (`ports/port02/portli` in the xHCI debugfs: +4 in 61 s against +7
+timeouts), the connector read `reverse` where it had read `normal` on 2026-12-06, and both episodes began when the
+dock's plug had just been handled. The owner flipped the plug at 02:59: in the next ten minutes no timeout, no ping
+above 5.3 ms, no dock reset, and three link errors. So this was the 10 Gbps link in that orientation or seating;
+it is not clean yet, and SuperSpeed host has never been validated on this port (the #72 note above). Separately,
+another session measured whole-dock resets tied to USB3 link power management on the dock's hubs and set the
+no-LPM quirk for them at run time; making that permanent is a kernel command-line decision not yet taken.
+
+## 2026-12-09 — a swap file behind zram (this tablet only)
+
+zram (zstd, half of RAM, the device package's first tier) was 92 % full with 0.2 GB free, at about 4:1. A 16 GB
+`/swapfile` at priority 10 was added behind it in `/etc/fstab` at the owner's request: the second tier the device
+package's comment anticipates "once memory pressure has actually been observed". It is local to this tablet. The
+kernel has no zswap and no zram writeback, so cold pages stay in zram and the overflow goes to flash.
+
+## 2026-12-09 — kernel candidate "73c" built on the tablet; not flown, not flashed
+
+The series through 0140 plus `kernel/config/config-usbmon-zswap.fragment` (USB_MON=m; ZSWAP=y, zstd, off by
+default). A full native rebuild in its own object directory: 25 min at -j6, 6330 objects, no warnings; `uname -v`
+will read `#8 SMP PREEMPT Wed Dec  9 15:00:38 PST 2026`; boot image `boot-73c-2d2e9aad.img` (sha256 2d2e9aad…cdb9e),
+init_boot unchanged (bf545b35…). The repo's 0136–0140 applied to the 0135 tree give the tree that was built.
+
+Gates against the build of the config of record (#72's):
+- the DTB is byte-equal to the flown pull-down image's;
+- Module.symvers gains `usb_mon_register` and `usb_mon_deregister`, loses nothing;
+- the config differs in the ZSWAP and USB_MON lines, and in `CONFIG_RUSTC_*` detection values because a Rust
+  compiler was installed on the tablet on 2026-12-07 (`CONFIG_RUST` is not enabled);
+- of 947 modules, ignoring the build ID, 942 are unchanged, the three patched ones (0137, 0138, 0140) differ as
+  intended, `cdns.ko` differs (it embeds `struct usb_bus`, which USB_MON grows; not loaded here), and `usbmon.ko`
+  is new. Against the modules installed on the tablet only `cdns.ko` differs, so the candidate can boot on the
+  present root filesystem.
+
+**A lesson for the gates.** Every module's file hash changed, although 942 are the same code: the build ID is
+computed before stripping and covers the debug information, which names the object directory. Module comparisons
+across object directories have to ignore those 20 bytes. Without the two config options the kernel image is the
+flown `boot-sb4a-pd-83f47577` (0140 touches a module only).
+
+Next for it: a RAM boot with the usual lock-in check before any flash.
