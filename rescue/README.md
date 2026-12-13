@@ -39,7 +39,8 @@ Why the initramfs is built into the kernel: this bootloader ignores the ramdisk 
 `fastboot boot` image. It appends the flashed `vendor_boot` and `init_boot` ramdisks instead.
 So the rescue userspace lives in the kernel image under its own directory `/ir`, and the
 kernel command line in the built-in device tree says `rdinit=/ir/init`. The rescue therefore
-works no matter what is in `init_boot`.
+runs nothing from the flashed ramdisks. The bootloader still has to be able to load them:
+what it does with an `init_boot` it cannot parse has not been tried.
 
 ## Layout
 
