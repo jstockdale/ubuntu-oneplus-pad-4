@@ -1,0 +1,336 @@
+#!/ir/bin/busybox sh
+# SPDX-License-Identifier: BSD-3-Clause
+# ir-fsck v2 -- look at, check and (only on an explicit go) repair the tablet's ext4 root
+# from the iceland rescue image.
+#
+# Read-only (the kernel's read-only flag is set on the partition first):
+#   ir-fsck info                partition, superblock summary, repair token, step results
+#   ir-fsck check               e2fsck -fn on the partition: full check, changes nothing
+#   ir-fsck rehearse            copies the metadata into memory (e2image -r), repairs THAT
+#                               copy with e2fsck -fy and checks it again; the partition is
+#                               only read
+#   ir-fsck status [STEP [N]]   what is running, what finished, last N lines of a step
+#   ir-fsck export              logs and undo files as a tar on USB LUN 7 (read-only)
+#   ir-fsck attach | detach     offer the disk to the laptop again (read-only) / take it away
+# Writing (each needs the token):
+#   ir-fsck probe TOKEN BLOCK   first-write test on one FREE block: write a pattern, read it
+#                               back from the device, put the old content back, read again
+#   ir-fsck repair TOKEN        e2fsck -fy with an undo file, then a second full check
+#   ir-fsck undo TOKEN          put back every block the repair overwrote (e2undo)
+#
+# TOKEN is printed by "info": REPAIR-<first 8 characters of the filesystem UUID>.
+# Typing it is the operator's statement that the owner said yes and the backup is done.
+# repair refuses unless check, rehearse and probe all ran and passed in this boot.
+# check, rehearse, probe, repair and undo run detached from the USB serial line, so a
+# dropped cable cannot interrupt them. Follow them with "ir-fsck status".
+#
+# Test hooks (laptop only): IR_PATH, IR_E2FS, IR_LOG, IR_UNDO, IR_EXPORT, IR_DEV (an image
+# file instead of the partition), IR_RUN (emulator), IR_FG=1 (stay in the foreground).
+PATH=${IR_PATH:-/ir/bin}; export PATH
+E=${IR_E2FS:-/ir/e2fs}; L=${IR_LOG:-/ir/log}; U=${IR_UNDO:-/ir/undo}; X=${IR_EXPORT:-/ir/export.tar}
+G=/sys/kernel/config/usb_gadget/ir/functions/mass_storage.0
+E2FSCK_CONFIG=$E/e2fsck.conf; export E2FSCK_CONFIG
+CMD=$1
+tool() { t=$1; shift; $IR_RUN $E/ld-linux-aarch64.so.1 --library-path $E $E/$t "$@"; }
+say() { echo "ir-fsck: $*"; [ -n "$IR_DEV" ] || echo "ir-fsck: $*" > /dev/kmsg; }
+die() { say "STOP: $*"; exit 3; }
+
+find_dev() {
+	if [ -n "$IR_DEV" ]; then DEV=$IR_DEV; DISK=; return; fi
+	DEV=; n=0
+	for u in /sys/class/block/*/uevent; do
+		if grep -q '^PARTNAME=userdata$' "$u"; then p=${u%/uevent}; DEV=/dev/${p##*/}; n=$((n + 1)); fi
+	done
+	[ $n -eq 1 ] || die "expected exactly one partition named userdata, found $n"
+	[ -b "$DEV" ] || die "$DEV is not a block device"
+	DISK=$(readlink -f /sys/class/block/${DEV##*/}/..); DISK=/dev/${DISK##*/}
+	[ -b "$DISK" ] && [ "$DISK" != "$DEV" ] || die "could not find the disk of $DEV"
+}
+header() { tool dumpe2fs -h "$DEV" 2>/dev/null; }
+field() { header | sed -n "s/^$1:[[:space:]]*//p" | head -1; }
+token() { echo "REPAIR-$(field 'Filesystem UUID' | cut -c1-8)"; }
+is_ext4_root() {
+	[ "$(field 'Filesystem magic number')" = 0xEF53 ] || die "$DEV has no ext4 superblock"
+	[ -n "$IR_DEV" ] || [ "$(field 'Filesystem volume name')" = UBPAD4_ROOT ] || die "$DEV is not labelled UBPAD4_ROOT"
+}
+not_mounted() { [ -n "$IR_DEV" ] && return 0; grep -q "^$DEV " /proc/mounts && die "$DEV is mounted"; return 0; }
+# The kernel's own read-only flag on the partition: with it set, a writing open is refused.
+ro_flag() {
+	[ -n "$IR_DEV" ] && return 0
+	blockdev --setro "$DEV" 2>/dev/null
+	[ "$(blockdev --getro "$DEV" 2>/dev/null)" = 1 ] || die "could not set the read-only flag on $DEV"
+}
+rw_flag() {
+	[ -n "$IR_DEV" ] && return 0
+	blockdev --setrw "$DEV" 2>/dev/null
+	[ "$(blockdev --getro "$DEV" 2>/dev/null)" = 0 ] || die "could not clear the read-only flag on $DEV"
+}
+flush() {
+	sync
+	[ -n "$IR_DEV" ] && return 0
+	blockdev --flushbufs "$DEV" 2>/dev/null
+	echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
+	return 0
+}
+memavail() { sed -n 's/^MemAvailable:[[:space:]]*\([0-9]*\).*/\1/p' /proc/meminfo; }
+write_gates() {
+	[ -n "$IR_DEV" ] && return 0
+	[ "$(cat /sys/devices/system/cpu/online)" = 0 ] || die "more than one CPU online ($(cat /sys/devices/system/cpu/online))"
+	[ "$(date +%s)" -gt 1780000000 ] || die "clock is not set; from the laptop: date -u -s @<seconds>"
+	m=$(memavail); [ "$m" -gt 4000000 ] || die "less than 4 GB of free memory ($m kB)"
+}
+undo_summary() { awk '/^Replayed block of size/ { n++; s += $5 } END { printf "%d blocks in %d runs", s / 4096, n }' "$1"; }
+run_alive() { p=$(cat "$L/running/pid" 2>/dev/null); [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+
+# Long steps detach from the serial line. The parent returns at once; the child logs to
+# $L/<step>-run.txt and leaves its exit code in $L/<step>-run.rc.
+start_bg() {
+	if [ -n "$IR_BG" ] || [ -n "$IR_FG" ]; then return 0; fi
+	if ! mkdir "$L/running" 2>/dev/null; then
+		run_alive || sleep 3
+		run_alive && die "another step is running: $(cat "$L/running/what" 2>/dev/null). See: ir-fsck status"
+		say "a stale run marker was found ($(cat "$L/running/what" 2>/dev/null)); its process is gone"
+		rm -rf "${L:?}/running"; mkdir "$L/running" || die "cannot create the run marker"
+	fi
+	echo "$CMD, started $(date -u '+%H:%M:%S') UTC at uptime $(cut -d' ' -f1 /proc/uptime) s" > "$L/running/what"
+	rm -f "${L:?}/${CMD:?}-run.rc"
+	IR_BG=1 setsid sh "$0" "$@" < /dev/null > "$L/$CMD-run.txt" 2>&1 &
+	say "$CMD started in the background. Follow it with: ir-fsck status $CMD"
+	exit 0
+}
+if [ -n "$IR_BG" ]; then
+	trap '' HUP INT QUIT PIPE
+	trap 'rc=$?; echo $rc > "$L/$CMD-run.rc"; rm -rf "${L:?}/running"' EXIT
+	echo $$ > "$L/running/pid"
+fi
+
+cmd_status() {
+	if [ -d "$L/running" ]; then
+		if run_alive; then say "RUNNING: $(cat "$L/running/what" 2>/dev/null)"; else say "run marker without a live process: $(cat "$L/running/what" 2>/dev/null)"; fi
+	else
+		say "no step is running"
+	fi
+	for n in check rehearse probe repair undo; do
+		[ -e "$L/$n-run.rc" ] && say "$n: finished, exit $(cat "$L/$n-run.rc")"
+	done
+	say "passed in this boot: check=$([ -s "$L/fsck-check.rc" ] && echo "ran, exit $(cat "$L/fsck-check.rc")" || echo no) rehearse=$([ -e "$L/rehearse.ok" ] && echo yes || echo no) probe=$([ -e "$L/probe.ok" ] && echo yes || echo no) repaired=$([ -e "$L/repair.ok" ] && echo yes || echo no)"
+	if [ -n "$1" ] && [ -e "$L/$1-run.txt" ]; then echo "--- last ${2:-15} lines of $1"; tail -n "${2:-15}" "$L/$1-run.txt"; fi
+	return 0
+}
+
+cmd_info() {
+	say "device $DEV"
+	header | grep -E '^(Filesystem volume name|Filesystem state|Filesystem features|Block count|Free blocks|Free inodes|Mount count|Last checked|FS Error count|First error|Last error|Orphan file inode|Journal start|Journal sequence)'
+	[ -n "$IR_DEV" ] || say "cpus online: $(cat /sys/devices/system/cpu/online)  MemAvailable: $(memavail) kB  clock: $(date -u '+%Y-%m-%d %H:%M:%S') UTC  read-only flag: $(blockdev --getro "$DEV" 2>/dev/null)"
+	say "repair token: $(token)"
+	cmd_status
+}
+
+cmd_check() {
+	not_mounted
+	start_bg "$@"
+	say "check: e2fsck -fn $DEV (read-only) started"
+	tool e2fsck -f -n "$DEV" > "$L/fsck-check.txt" 2>&1; rc=$?
+	echo $rc > "$L/fsck-check.rc"
+	tail -n 6 "$L/fsck-check.txt"
+	say "check: $(wc -l < "$L/fsck-check.txt") lines, e2fsck exit $rc (0 = clean, 4 = errors found and left alone, 8 or more = could not run)"
+	return $rc
+}
+
+cmd_rehearse() {
+	not_mounted
+	if [ -z "$IR_DEV" ]; then m=$(memavail); [ "$m" -gt 6000000 ] || die "less than 6 GB of free memory ($m kB)"; fi
+	start_bg "$@"
+	mkdir -p "$U"; rm -f "${L:?}/rehearse.ok" "${U:?}/meta.raw" "${U:?}/rehearse.e2undo"
+	M=$U/meta.raw
+	say "rehearse: copying the metadata of $DEV into memory (e2image -r); the partition is only read"
+	tool e2image -r "$DEV" "$M" > "$L/rehearse-e2image.txt" 2>&1; rc=$?
+	if [ $rc -ne 0 ]; then cat "$L/rehearse-e2image.txt"; rm -f "${U:?}/meta.raw"; say "RESULT: rehearsal did NOT run (e2image exit $rc)"; return 1; fi
+	say "rehearse: copy holds $(du -k "$M" | cut -f1) kB"
+	tool e2fsck -f -n "$M" > "$L/rehearse-check.txt" 2>&1; c=$?
+	say "rehearse: check of the copy: exit $c, $(wc -l < "$L/rehearse-check.txt") lines"
+	tool e2fsck -f -y -z "$U/rehearse.e2undo" "$M" > "$L/rehearse-repair.txt" 2>&1; r=$?
+	tail -n 4 "$L/rehearse-repair.txt"
+	say "rehearse: repair of the copy: exit $r, undo file $(wc -c < "$U/rehearse.e2undo" 2>/dev/null) bytes"
+	tool e2fsck -f -n "$M" > "$L/rehearse-verify.txt" 2>&1; v=$?
+	tail -n 2 "$L/rehearse-verify.txt"
+	tool e2undo -n -v "$U/rehearse.e2undo" "$M" > "$L/rehearse-undo-blocks.txt" 2>&1
+	say "rehearse: the repair wrote $(undo_summary "$L/rehearse-undo-blocks.txt")"
+	rm -f "${U:?}/meta.raw" "${U:?}/rehearse.e2undo"
+	if [ $r -le 2 ] && [ $v -eq 0 ]; then
+		: > "$L/rehearse.ok"
+		say "RESULT: rehearsal in memory repaired and verified clean (check $c, repair $r, verify $v). The partition was not written."
+		return 0
+	fi
+	say "RESULT: rehearsal NOT clean (check $c, repair $r, verify $v). Do not repair."
+	return 1
+}
+
+cmd_probe() {
+	[ "$1" = "$(token)" ] || die "wrong or missing token; run: ir-fsck info"
+	b=$2
+	case "$b" in ''|*[!0-9]*) die "probe needs a block number: ir-fsck probe TOKEN BLOCK" ;; esac
+	bc=$(field 'Block count')
+	case "$bc" in ''|*[!0-9]*) die "cannot read the block count" ;; esac
+	[ "$b" -ge 64 ] && [ "$b" -lt $((bc - 64)) ] || die "block $b is out of range"
+	not_mounted
+	[ -s "$L/fsck-check.rc" ] || die "run 'ir-fsck check' first in this boot"
+	write_gates
+	t=$(tool debugfs -R "testb $b" "$DEV" 2>/dev/null)
+	[ "$t" = "Block $b not in use" ] || die "block $b is not a free block here (debugfs says: $t)"
+	start_bg probe "$@"
+	W=$((b - 4))
+	mkdir -p "$U"; rm -f "${L:?}/probe.ok" "${U:?}"/probe.*
+	D=; dd if="$DEV" of=/dev/null bs=4096 skip=$W count=1 iflag=direct 2>/dev/null && D=iflag=direct
+	rd() { dd if="$DEV" of="$1" bs=4096 skip=$W count=9 $D 2>/dev/null && [ "$(wc -c < "$1")" -eq 36864 ]; }
+	flush
+	rd "$U/probe.w0" || die "cannot read blocks $W to $((W + 8))"
+	dd if="$U/probe.w0" of="$U/probe.orig" bs=4096 skip=4 count=1 2>/dev/null
+	head -c 4096 /dev/urandom > "$U/probe.pat"
+	[ "$(wc -c < "$U/probe.pat")" -eq 4096 ] && [ "$(wc -c < "$U/probe.orig")" -eq 4096 ] || die "could not prepare the pattern"
+	cmp -s "$U/probe.pat" "$U/probe.orig" && die "pattern equals the old content"
+	{ dd if="$U/probe.w0" bs=4096 count=4 2>/dev/null; cat "$U/probe.pat"; dd if="$U/probe.w0" bs=4096 skip=5 count=4 2>/dev/null; } > "$U/probe.expect"
+	[ "$(wc -c < "$U/probe.expect")" -eq 36864 ] || die "could not prepare the expected window"
+	say "probe: block $b is free; old content sha256 $(sha256sum < "$U/probe.orig" | cut -c1-64); read mode ${D:-buffered after a cache drop}"
+	rw_flag
+	say "probe: writing the pattern to block $b of $DEV"
+	dd if="$U/probe.pat" of="$DEV" bs=4096 seek=$b count=1 conv=notrunc,fsync 2>"$L/probe-write1.txt"; w1=$?
+	flush
+	rd "$U/probe.w1"; r1=$?
+	say "probe: writing the old content back to block $b"
+	dd if="$U/probe.orig" of="$DEV" bs=4096 seek=$b count=1 conv=notrunc,fsync 2>"$L/probe-write2.txt"; w2=$?
+	flush
+	rd "$U/probe.w2"; r2=$?
+	ro_flag
+	p1=bad; cmp -s "$U/probe.expect" "$U/probe.w1" && p1=ok
+	p2=bad; cmp -s "$U/probe.w0" "$U/probe.w2" && p2=ok
+	say "probe: write exit $w1/$w2, read exit $r1/$r2; pattern read back with untouched neighbours: $p1; old content back in place: $p2"
+	if [ $w1 -eq 0 ] && [ $w2 -eq 0 ] && [ $p1 = ok ] && [ $p2 = ok ]; then
+		: > "$L/probe.ok"
+		say "RESULT: write probe passed. Blocks $W to $((W + 8)) are as they were."
+		return 0
+	fi
+	[ $p2 = ok ] || say "block $b (free space) does not hold its old content; the old content is in $U/probe.orig"
+	say "RESULT: write probe FAILED. Do not repair."
+	return 1
+}
+
+detach_luns() {
+	# The laptop must not read a disk that is being changed: take it out of the USB gadget first.
+	[ -d $G ] || { say "no USB gadget here"; return 0; }
+	for l in $G/lun.*; do
+		[ "$(cat $l/file 2>/dev/null)" = "$DISK" ] || continue
+		echo > $l/file 2>/dev/null || { echo 1 > $l/forced_eject 2>/dev/null; }
+		[ -z "$(cat $l/file 2>/dev/null)" ] || die "could not detach $DISK from the USB gadget (${l##*/}); eject it on the laptop first"
+		say "detached $DISK from the USB gadget (${l##*/})"
+	done
+}
+
+cmd_attach() {
+	[ -d $G ] || die "no USB gadget here"
+	[ -d "$L/running" ] && die "a step is running; attach after it"
+	n=${DISK##*/}; idx=$(printf '%d' "'${n#sd}"); idx=$((idx - 97))
+	l=$G/lun.$idx
+	[ -d $l ] || die "no LUN slot $idx for $DISK"
+	[ "$(cat $l/file 2>/dev/null)" = "$DISK" ] && { say "$DISK is already offered on lun $idx, ro=$(cat $l/ro)"; return 0; }
+	[ -z "$(cat $l/file 2>/dev/null)" ] || die "lun $idx holds something else: $(cat $l/file)"
+	[ "$(cat $l/ro)" = 1 ] || echo 1 > $l/ro
+	[ "$(cat $l/ro)" = 1 ] || die "lun $idx is not read-only"
+	echo "$DISK" > $l/file || die "lun $idx refused $DISK"
+	say "offered $DISK on lun $idx, ro=$(cat $l/ro)"
+}
+
+cmd_repair() {
+	[ "$1" = "$(token)" ] || die "wrong or missing token; run: ir-fsck info"
+	not_mounted
+	[ -s "$L/fsck-check.rc" ] || die "run 'ir-fsck check' first in this boot"
+	[ -e "$L/rehearse.ok" ] || die "run 'ir-fsck rehearse' first in this boot; it has to pass"
+	[ -e "$L/probe.ok" ] || die "run 'ir-fsck probe' first in this boot; it has to pass"
+	write_gates
+	[ -e "$U/userdata.e2undo" ] && die "$U/userdata.e2undo exists: a repair already ran in this boot"
+	[ -e "$U/userdata.e2undo.applied" ] && die "a repair was already run and undone in this boot; stop and think"
+	start_bg repair "$@"
+	mkdir -p "$U"; rm -f "${L:?}/repair.ok"
+	detach_luns
+	header > "$L/fsck-before-header.txt"
+	dd if="$DEV" of="$U/first-4MiB.before" bs=1M count=4 2>/dev/null
+	rw_flag
+	say "repair: e2fsck -fy $DEV started, undo file $U/userdata.e2undo"
+	tool e2fsck -f -y -z "$U/userdata.e2undo" "$DEV" > "$L/fsck-repair.txt" 2>&1; rc=$?
+	echo $rc > "$L/fsck-repair.rc"
+	flush
+	ro_flag
+	tail -n 4 "$L/fsck-repair.txt"
+	say "repair: e2fsck exit $rc (0 = nothing to fix, 1 or 2 = fixed, 4 = errors left, 8 or more = could not run)"
+	say "verify: e2fsck -fn $DEV started"
+	tool e2fsck -f -n "$DEV" > "$L/fsck-verify.txt" 2>&1; vrc=$?
+	echo $vrc > "$L/fsck-verify.rc"
+	cat "$L/fsck-verify.txt"
+	header > "$L/fsck-after-header.txt"
+	tool e2undo -n -v "$U/userdata.e2undo" "$DEV" > "$L/repair-undo-blocks.txt" 2>&1
+	say "undo file: $(wc -c < "$U/userdata.e2undo" 2>/dev/null) bytes, holding $(undo_summary "$L/repair-undo-blocks.txt"), sha256 $(sha256sum < "$U/userdata.e2undo" | cut -c1-64)"
+	if [ $rc -le 2 ] && [ $vrc -eq 0 ]; then
+		: > "$L/repair.ok"
+		say "RESULT: repaired and verified clean. state: $(field 'Filesystem state'). The undo file is in memory only: run 'ir-fsck export' and copy it off before any reboot."
+		return 0
+	fi
+	say "RESULT: NOT clean (repair exit $rc, verify exit $vrc). Nothing more is done. Do not reboot; the undo file is in memory only."
+	return 1
+}
+
+cmd_undo() {
+	[ "$1" = "$(token)" ] || [ "$1" = FORCE-UNDO ] || die "wrong or missing token"
+	not_mounted
+	[ -s "$U/userdata.e2undo" ] || die "no undo file"
+	write_gates
+	start_bg undo "$@"
+	detach_luns
+	rw_flag
+	say "undo: e2undo started"
+	tool e2undo "$U/userdata.e2undo" "$DEV" > "$L/fsck-undo.txt" 2>&1; rc=$?
+	flush
+	ro_flag
+	tail -n 5 "$L/fsck-undo.txt"
+	say "undo: e2undo exit $rc"
+	[ $rc -eq 0 ] && { rm -f "${L:?}/repair.ok"; mv "$U/userdata.e2undo" "$U/userdata.e2undo.applied"; }
+	tool e2fsck -f -n "$DEV" > "$L/fsck-after-undo.txt" 2>&1; vrc=$?
+	say "RESULT: undo exit $rc; check afterwards: exit $vrc, $(wc -l < "$L/fsck-after-undo.txt") lines (the first check had exit $(cat "$L/fsck-check.rc" 2>/dev/null), $(wc -l < "$L/fsck-check.txt" 2>/dev/null) lines)"
+	return $rc
+}
+
+cmd_export() {
+	[ -d "$L/running" ] && die "a step is running; export after it"
+	l=$G/lun.7
+	if [ -d $l ]; then echo > $l/file 2>/dev/null; [ -z "$(cat $l/file 2>/dev/null)" ] || die "lun 7 is busy; eject it on the laptop first"; fi
+	S=$X.d; rm -rf "${X:?}.d" "${X:?}"; mkdir -p "$S/log" "$S/undo"
+	cp -p "$L"/* "$S/log/" 2>/dev/null
+	[ -d "$U" ] && for f in "$U"/*; do [ -f "$f" ] && [ "${f##*/}" != meta.raw ] && cp -p "$f" "$S/undo/"; done
+	[ -n "$IR_DEV" ] || dmesg > "$S/dmesg.txt" 2>&1
+	( cd "$S" && { sha256sum log/* undo/* 2>/dev/null > SHA256SUMS; tar -cf "$X" .; } ) || die "tar failed"
+	rm -rf "${X:?}.d"
+	sz=$(wc -c < "$X"); [ $((sz % 512)) -eq 0 ] || die "tar size $sz is not a multiple of 512"
+	say "export: $X, $sz bytes, sha256 $(sha256sum < "$X" | cut -c1-64)"
+	[ -d $l ] || { say "no USB gadget here"; return 0; }
+	echo 1 > $l/ro; [ "$(cat $l/ro)" = 1 ] || die "lun 7 is not read-only"
+	echo "$X" > $l/file || die "lun 7 refused $X"
+	say "export: offered read-only on USB lun 7"
+}
+
+mkdir -p "$L"
+find_dev
+# Every call that is not itself a running step puts the read-only flag back on.
+[ -n "$IR_BG" ] || [ -d "$L/running" ] || ro_flag
+is_ext4_root
+case "$CMD" in
+info) cmd_info ;;
+status) cmd_status "$2" "$3" ;;
+check) cmd_check "$@" ;;
+rehearse) cmd_rehearse "$@" ;;
+probe) cmd_probe "$2" "$3" ;;
+repair) cmd_repair "$2" ;;
+undo) cmd_undo "$2" ;;
+export) cmd_export ;;
+attach) cmd_attach ;;
+detach) [ -d "$L/running" ] && die "a step is running"; detach_luns ;;
+*) sed -n '3,28p' "$0"; exit 2 ;;
+esac

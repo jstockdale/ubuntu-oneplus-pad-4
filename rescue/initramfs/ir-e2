@@ -1,0 +1,7 @@
+#!/ir/bin/busybox sh
+# SPDX-License-Identifier: BSD-3-Clause
+# ir-e2 TOOL ARGS... -- run a bundled e2fsprogs tool (e2fsck debugfs dumpe2fs e2image e2undo).
+# Nothing here is read-only by itself: use "debugfs -c", "e2fsck -n", "dumpe2fs" for looking.
+t=$1; shift
+E2FSCK_CONFIG=/ir/e2fs/e2fsck.conf; export E2FSCK_CONFIG
+exec /ir/e2fs/ld-linux-aarch64.so.1 --library-path /ir/e2fs /ir/e2fs/$t "$@"

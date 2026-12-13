@@ -1,0 +1,5 @@
+arm64 e2fsprogs 1.47.2 binaries and the libraries they need, copied unchanged on 2026-12-12 from the
+port's rootfs tree /srv/ubuntu-iceland/rootfs (Ubuntu packages e2fsprogs, libext2fs2, libcom-err2, libss2,
+libblkid1, libuuid1, libc6). Licences: e2fsprogs GPL-2.0 (libext2fs/libe2p LGPL-2.0, libss/libcom_err MIT-style),
+util-linux libblkid LGPL-2.1+, libuuid BSD-3-Clause, glibc LGPL-2.1+. Run through the bundled loader:
+  /ir/e2fs/ld-linux-aarch64.so.1 --library-path /ir/e2fs /ir/e2fs/<tool>

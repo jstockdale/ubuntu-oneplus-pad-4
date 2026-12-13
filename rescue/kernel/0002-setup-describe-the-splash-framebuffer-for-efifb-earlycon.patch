@@ -1,0 +1,32 @@
+diff --git a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
+index 3244804b8621..2e31405c934c 100644
+--- a/arch/arm64/kernel/setup.c
++++ b/arch/arm64/kernel/setup.c
+@@ -7,6 +7,8 @@
+  */
+ 
+ #include <linux/acpi.h>
++#include <linux/sysfb.h>
++#include <linux/screen_info.h>
+ #include <linux/export.h>
+ #include <linux/kernel.h>
+ #include <linux/stddef.h>
+@@ -328,6 +330,18 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
+ 	 * cpufeature code and early parameters.
+ 	 */
+ 	jump_label_init();
++	/*
++	 * ICELAND DIAGNOSTIC 2026-12-11 (never ship): describe the bootloader's
++	 * continuous-splash framebuffer (cont_splash_region, stock dtbo) so
++	 * earlycon=efifb writes every kernel message straight to the panel.
++	 */
++	sysfb_primary_display.screen = (struct screen_info){
++		.orig_video_isVGA = VIDEO_TYPE_EFI,
++		.lfb_base = 0xfc800000, .lfb_width = 3392, .lfb_height = 2400,
++		.lfb_depth = 32, .lfb_linelength = 13568, .lfb_size = 0x1f0e000,
++		.red_size = 8, .red_pos = 16, .green_size = 8, .green_pos = 8,
++		.blue_size = 8, .blue_pos = 0, .rsvd_size = 8, .rsvd_pos = 24,
++	};
+ 	parse_early_param();
+ 
+ 	dynamic_scs_init();

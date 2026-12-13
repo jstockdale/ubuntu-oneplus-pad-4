@@ -1,0 +1,34 @@
+Rescue-only kernel changes
+==========================
+
+These two patches are applied by ../build-rescue.sh to the port's kernel tree for the duration
+of a rescue build and are taken out again afterwards.  They are diagnostics.  They never belong
+in the installed kernel, and they are deliberately not part of kernel/patches at the top of
+this repository.
+
+0001  arch/arm64/kernel/fdt-handoff.c
+      The built-in device tree's own no-map regions become holes in the memory map as well, so
+      that a region the vendor tree only reserves (the bootloader's splash framebuffer) can be
+      mapped as I/O memory.
+
+0002  arch/arm64/kernel/setup.c
+      Hard-codes a screen_info for the bootloader's splash framebuffer of this panel
+      (0xfc800000, 3392x2400, 32 bpp, 13568 bytes per line), so that `earlycon=efifb` prints
+      every kernel message on the tablet's screen.  It is tied to one panel and one bootloader
+      and is wrong for anything else.  Console output is slow with it, because every line is
+      drawn into the framebuffer.
+
+Both files carry `SPDX-License-Identifier: GPL-2.0-only`, and a kernel patch is licensed like
+the file it changes (LICENSES/GPL-2.0-only.txt; the same rule kernel/patches/README states).
+
+The patches are kept byte for byte as they were applied for the v25 image.  They have no mail
+header because they were never meant to be sent anywhere.  Origin: this port, 2026-12-11.
+
+build-rescue.sh makes three more edits in the same reversible way, as text replacements:
+
+  board DTS (BSD-3-Clause)   the rescue command line, and `splash@fc800000` as a no-map region
+  arm-smmu-qcom.c            `qcom,kaanapali-mdss` joins qcom_smmu_client_of_match, so the
+                             display keeps an identity domain and the splash survives the
+                             SMMU probe.  This one is a real port bug and is a candidate for
+                             kernel/patches in its own right.
+  .config                    the initramfs built in; the charger stack =y instead of =m

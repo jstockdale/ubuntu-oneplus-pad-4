@@ -1,0 +1,69 @@
+diff --git a/arch/arm64/kernel/fdt-handoff.c b/arch/arm64/kernel/fdt-handoff.c
+index 9195ccabea42..9b1ef3c6ab66 100644
+--- a/arch/arm64/kernel/fdt-handoff.c
++++ b/arch/arm64/kernel/fdt-handoff.c
+@@ -38,7 +38,8 @@ struct fdt_handoff_work {
+ 	struct fdt_handoff_range reserved[FDT_HANDOFF_MAX_RANGES];
+ 	struct fdt_handoff_range nomap[FDT_HANDOFF_MAX_RANGES];
+ 	struct fdt_handoff_range own[FDT_HANDOFF_MAX_RANGES];
+-	int nr_ram, nr_reserved, nr_nomap, nr_own;
++	struct fdt_handoff_range own_nomap[FDT_HANDOFF_MAX_RANGES];
++	int nr_ram, nr_reserved, nr_nomap, nr_own, nr_own_nomap;
+ 	fdt64_t memory_reg[FDT_HANDOFF_MAX_RANGES * 2];
+ };
+ 
+@@ -378,6 +379,30 @@ static int __init fdt_handoff_read_own(const void *mainline,
+ 	return 0;
+ }
+ 
++/*
++ * ICELAND DIAGNOSTIC 2026-12-11: the built-in tree's own no-map regions
++ * become holes in memory too, so a region the vendor tree only reserves
++ * (the continuous-splash framebuffer) can be ioremapped by a driver.
++ */
++static int __init fdt_handoff_read_own_nomap(const void *mainline,
++					     struct fdt_handoff_work *work)
++{
++	int ret, child, node = fdt_path_offset(mainline, "/reserved-memory");
++
++	if (node < 0)
++		return node == -FDT_ERR_NOTFOUND ? 0 : node;
++	fdt_for_each_subnode(child, mainline, node) {
++		if (!fdt_handoff_enabled(mainline, child) ||
++		    !fdt_getprop(mainline, child, "no-map", NULL))
++			continue;
++		ret = fdt_handoff_ranges(mainline, child, work->own_nomap,
++					 &work->nr_own_nomap);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
+ /*
+  * Collects usable memory and the fixed reservations of the stock tree. The
+  * built-in tree MAINLINE has the last word on the regions it reserves itself.
+@@ -425,6 +450,15 @@ static int __init fdt_handoff_read_memory(const void *stock,
+ 	ret = fdt_handoff_read_own(mainline, work);
+ 	if (ret)
+ 		return ret;
++	ret = fdt_handoff_read_own_nomap(mainline, work);
++	if (ret)
++		return ret;
++	for (int i = 0; i < work->nr_own_nomap; i++) {
++		ret = fdt_handoff_subtract(work->ram, &work->nr_ram,
++					   work->own_nomap[i]);
++		if (ret)
++			return ret;
++	}
+ 	for (int i = 0; i < work->nr_nomap; i++) {
+ 		if (fdt_handoff_contains(work->own, work->nr_own,
+ 					 work->nomap[i].start, work->nomap[i].end))
+@@ -586,6 +620,7 @@ static int __init fdt_handoff_prepare(const void *stock, const char *builtin,
+ 			return ret;
+ 	}
+ 	work->nr_ram = work->nr_reserved = work->nr_nomap = work->nr_own = 0;
++	work->nr_own_nomap = 0;
+ 	ret = fdt_handoff_read_memory(stock, builtin, work);
+ 	if (ret)
+ 		return ret;
